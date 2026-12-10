@@ -1,25 +1,29 @@
-# Panduan Instalasi & Menjalankan Holo (macOS & Windows)
+# Panduan Instalasi & Menjalankan Holo (`Holo-share`)
 
-Panduan ini disusun dari nol agar project bisa langsung dijalankan di **macOS** maupun **Windows**.
+Panduan ini disusun agar project di folder ini bisa langsung dijalankan di **Windows** maupun **macOS** menggunakan struktur baru (`run_server.py`, `run_bot.py`, `run_cli.py`, folder `holo/`, dan `data/`).
+
+---
+
+## Ringkasan Cepat (Kalau Sudah Pernah Setup di Folder Lama)
+
+Kalau di laptop kamu sebelumnya sudah terinstall **Python 3.10/3.11**, **Git**, **FFmpeg**, **Ollama** (dan model `qwen3:8b` / `nomic-embed-text`), serta **Bot Discord** sudah dibuat, kamu **tidak perlu ulang dari Langkah 1**. Cukup lakukan ini di folder `Holo-share`:
+
+1. Buat & aktifkan `.venv`, lalu install dependency (lihat **Langkah 3** — kalau belum ada `.venv` di folder ini).
+2. Copy `.env.example` menjadi `.env`, lalu isi minimal `OWNER_NAME`, `DISCORD_TOKEN`, `DISCORD_OWNER_ID`, dan setting LLM/VOICEVOX/RVC (lihat **Langkah 5**).
+3. *(Opsional)* Kalau mau bawa jadwal atau memori dari folder lama, copy `schedule.json` / `longmem.db` / `memory.json` ke folder `data/`. Kalau mau mulai bersih, biarkan `data/` kosong.
+4. Langsung lompat ke **Langkah 6 — Menjalankan Holo**.
 
 ---
 
 ## 1. Prasyarat (Wajib Terinstall)
 
-Sebelum mulai, pastikan sudah terinstall:
-1. **Python 3.10 atau 3.11** (disarankan 3.11; pastikan `git` juga terinstall karena salah satu package di-install dari GitHub).
+Sebelum mulai dari nol, pastikan sudah terinstall:
+1. **Python 3.10 atau 3.11** (disarankan 3.11) + **Git** (wajib karena salah satu library Discord voice di-install dari GitHub).
 2. **FFmpeg** (wajib untuk memutar suara di Discord Voice Channel).
-3. **Opus** (khusus macOS agar Discord voice bisa berjalan).
+3. **Opus** (khusus macOS agar Discord voice bisa berjalan; di Windows sudah ikut dengan `discord.py`).
 4. **Ollama** (jika ingin pakai LLM lokal gratis & memori jangka panjang) — download di [ollama.com](https://ollama.com).
 
-### Install Prasyarat di macOS
-Buka **Terminal**, lalu jalankan (menggunakan Homebrew):
-```bash
-brew install python@3.11 git ffmpeg opus
-```
-
-### Install Prasyarat di Windows
-Buka **PowerShell**, lalu jalankan (menggunakan `winget`):
+### Install Prasyarat di Windows (PowerShell)
 ```powershell
 winget install Python.Python.3.11
 winget install Git.Git
@@ -27,9 +31,14 @@ winget install Gyan.FFmpeg
 ```
 > Setelah install di Windows, **tutup lalu buka ulang PowerShell** supaya perintah `python`, `git`, dan `ffmpeg` dikenali.
 
+### Install Prasyarat di macOS (Terminal + Homebrew)
+```bash
+brew install python@3.11 git ffmpeg opus
+```
+
 ---
 
-## 2. Siapkan Model Ollama (Jika Pakai Mode Lokal / Memori Panjang)
+## 2. Siapkan Model Ollama (Untuk LLM Lokal & Memori Panjang)
 
 Install Ollama dari [ollama.com](https://ollama.com), pastikan aplikasi Ollama berjalan, lalu download modelnya:
 
@@ -37,17 +46,27 @@ Install Ollama dari [ollama.com](https://ollama.com), pastikan aplikasi Ollama b
 # Model utama LLM (wajib kalau HOLO_PROVIDER=ollama)
 ollama pull qwen3:8b
 
-# Model embedding untuk memori jangka panjang (opsional tapi disarankan)
+# Model embedding untuk memori jangka panjang (disarankan)
 ollama pull nomic-embed-text
 ```
 
-> **Catatan:** Kalau kamu hanya ingin pakai **OpenAI** (`HOLO_PROVIDER=openai`) tanpa install Ollama, tidak masalah — Holo tetap jalan tanpa memori jangka panjang.
+> **Catatan:** Jika hanya ingin memakai **OpenAI** (`HOLO_PROVIDER=openai`) tanpa install Ollama, Holo tetap bisa berjalan (hanya fitur memori jangka panjang `longmem` yang otomatis nonaktif).
 
 ---
 
-## 3. Install Dependency Python
+## 3. Buat Virtual Environment & Install Dependency
 
-Masuk ke folder project ini lewat Terminal / PowerShell.
+Buka Terminal / PowerShell di dalam folder root project ini (`Holo-share`).
+
+### Di Windows (PowerShell)
+```powershell
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install --upgrade pip
+pip install -r requirements.txt
+```
+> Jika PowerShell menolak `Activate.ps1` karena Execution Policy, jalankan sekali saja:
+> `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`
 
 ### Di macOS
 ```bash
@@ -57,93 +76,115 @@ pip install --upgrade pip
 pip install -r requirements.txt
 ```
 
-### Di Windows (PowerShell)
-```powershell
-python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-pip install --upgrade pip
-pip install -r requirements.txt
-```
-> Jika PowerShell menolak `Activate.ps1` karena Execution Policy, jalankan dulu sekali:
-> `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`
+---
+
+## 4. Siapkan Bot Discord, Token, & User ID
+
+1. Buka [Discord Developer Portal](https://discord.com/developers/applications).
+   - **Kalau belum punya bot:** klik **New Application** → isi nama (misal `Holo`) → **Create**.
+   - **Kalau sudah punya bot sebelumnya:** langsung klik aplikasi bot kamu di daftar.
+2. Masuk ke menu **Bot** (di sidebar kiri):
+   - Klik **Reset Token** → konfirmasi → **Copy** token yang muncul (ini untuk `DISCORD_TOKEN`).
+   - Scroll ke bagian **Privileged Gateway Intents**, lalu **AKTIFKAN `Message Content Intent`** → **Save Changes**. *(Wajib aktif agar bot bisa membaca pesan teks).*
+3. **Jika bot belum ada di server Discord kamu**, undang lewat **OAuth2 → URL Generator**:
+   - Centang **Scopes**: `bot`.
+   - Centang **Bot Permissions**: `Send Messages`, `Read Message History`, `Connect`, `Speak`.
+   - Buka **Generated URL** di paling bawah untuk mengundang bot ke server kamu.
+4. Ambil **User ID Discord kamu** (`DISCORD_OWNER_ID`):
+   - Di aplikasi Discord: **Settings → Advanced → aktifkan Developer Mode**.
+   - Klik kanan profil kamu → **Copy User ID**.
 
 ---
 
-## 4. Buat Bot Discord & Ambil Token
+## 5. Buat & Isi File `.env`
 
-1. Buka [Discord Developer Portal](https://discord.com/developers/applications) -> **New Application**.
-2. Masuk ke menu **Bot** -> klik **Reset Token** -> copy token-nya (`DISCORD_TOKEN`).
-3. Masih di menu **Bot**, scroll ke bawah ke bagian **Privileged Gateway Intents**, lalu **AKTIFKAN**:
-   - **Message Content Intent** (wajib!)
-4. Masuk ke **OAuth2 -> URL Generator**:
-   - Centang scope: `bot`
-   - Centang permission: `Send Messages`, `Read Message History`, `Connect`, `Speak`
-   - Buka link yang dihasilkan untuk mengundang bot ke server Discord kamu.
-5. Ambil **User ID Discord kamu** (`DISCORD_OWNER_ID`):
-   - Di aplikasi Discord: **Settings -> Advanced -> aktifkan Developer Mode**.
-   - Klik kanan profil kamu -> **Copy User ID**.
-
----
-
-## 5. Konfigurasi File `.env`
+Jangan edit kode Python untuk mengisi token/ID — semua pengaturan sekarang dibaca dari file `.env` lewat `holo/config.py`.
 
 Copy file `.env.example` menjadi `.env`:
 
-- **macOS:**
-  ```bash
-  cp .env.example .env
-  ```
 - **Windows (PowerShell):**
   ```powershell
   Copy-Item .env.example .env
   ```
+- **macOS:**
+  ```bash
+  cp .env.example .env
+  ```
 
-Lalu buka file `.env` dan isi minimal bagian berikut:
+Buka `.env`, lalu sesuaikan bagian berikut *(tulis tanpa tanda kutip dan tanpa spasi di sekitar `=`)*:
 
+### Pengaturan Dasar (Wajib)
 ```env
+BOT_NAME=Holo
 OWNER_NAME=NamaKamu
 
-# Pilih "ollama" (gratis/lokal) atau "openai" (butuh API key)
+# Pilih "ollama" (lokal/gratis) atau "openai" (butuh API key)
 HOLO_PROVIDER=ollama
+OLLAMA_MODEL=qwen3:8b
+OPENAI_MODEL=gpt-4o-mini
 OPENAI_API_KEY=
 
-# Wajib untuk Discord Bot
+# Discord
 DISCORD_TOKEN=paste-token-bot-discord-di-sini
 DISCORD_OWNER_ID=paste-user-id-discord-kamu-di-sini
-# Opsional: ID Discord teman yang boleh ikut ngobrol (pisahkan koma)
+
+# Opsional: User ID Discord teman yang boleh ngobrol (pisahkan dengan koma)
 DISCORD_FRIEND_IDS=
 ```
 
-> **Penting:** Jangan pernah membagikan file `.env` yang sudah berisi token/API key ke orang lain! File `.env` sudah otomatis diabaikan Git melalui `.gitignore`.
+### Pengaturan Suara Tambahan (Opsional)
+Secara default, `.env.example` menonaktifkan VOICEVOX dan RVC (`false`) agar Holo langsung memakai **Edge-TTS** tanpa setup tambahan. Kalau kamu mau pakai VOICEVOX dan/atau RVC:
+
+```env
+# VOICEVOX (untuk suara Jepang)
+VOICEVOX_ON=true
+VOICEVOX_URL=http://127.0.0.1:50021
+VOICEVOX_SPEAKER=14
+
+# RVC (mengubah suara TTS menjadi model suara Holo)
+RVC_ON=true
+RVC_URL=http://localhost:7897/run
+RVC_MODEL=holo.pth
+RVC_INDEX=C:\path\lengkap\ke\file.index
+RVC_INDEX_DROPDOWN=logs\holo\nama_file.index
+```
+
+> **Penting:** Jangan pernah membagikan atau meng-upload file `.env` yang berisi token/API key. File `.env` dan isi folder `data/` sudah otomatis diabaikan Git lewat `.gitignore`.
 
 ---
 
 ## 6. Menjalankan Holo
 
-Kamu butuh **2 jendela Terminal / PowerShell** (pastikan keduanya sudah mengaktifkan `.venv`).
+### A. Nyalakan Service Pendukung (Sesuai `.env` Kamu)
+1. **Ollama**: pastikan berjalan jika `HOLO_PROVIDER=ollama` atau ingin memakai `longmem` (`nomic-embed-text`).
+2. **VOICEVOX Engine** *(jika `VOICEVOX_ON=true`)*: jalankan aplikasinya, lalu pastikan bisa dibuka di `http://127.0.0.1:50021/docs`.
+3. **RVC WebUI** *(jika `RVC_ON=true`)*: jalankan `go-web.bat` di folder instalasi RVC WebUI kamu sampai aktif di port `7897`.
 
-### Terminal 1 — Jalankan Brain Server (Otak Holo)
-- **macOS:**
-  ```bash
-  source .venv/bin/activate
-  python run_server.py
-  ```
+### B. Jalankan Brain Server & Discord Bot
+Kamu butuh **2 jendela Terminal / PowerShell** di folder `Holo-share` (pastikan `.venv` aktif di keduanya):
+
+**Terminal 1 — Jalankan Brain Server (Otak Holo):**
 - **Windows (PowerShell):**
   ```powershell
   .\.venv\Scripts\Activate.ps1
+  python run_server.py
+  ```
+- **macOS:**
+  ```bash
+  source .venv/bin/activate
   python run_server.py
   ```
 Tunggu sampai muncul pesan `Uvicorn running on http://127.0.0.1:8000`.
 
-### Terminal 2 — Jalankan Discord Bot
-- **macOS:**
-  ```bash
-  source .venv/bin/activate
-  python run_bot.py
-  ```
+**Terminal 2 — Jalankan Discord Bot:**
 - **Windows (PowerShell):**
   ```powershell
   .\.venv\Scripts\Activate.ps1
+  python run_bot.py
+  ```
+- **macOS:**
+  ```bash
+  source .venv/bin/activate
   python run_bot.py
   ```
 Jika berhasil, akan muncul:
@@ -153,24 +194,40 @@ opus loaded: True
 ```
 
 ### Alternatif: Mode Terminal / CLI (Tanpa Discord)
-Jika hanya ingin ngobrol lewat terminal (ketik atau tekan Enter untuk bicara lewat mic), pastikan Terminal 1 (`run_server.py`) menyala, lalu di Terminal 2 jalankan:
+Jika hanya ingin ngobrol lewat terminal (ketik pesan, atau tekan **Enter** kosong untuk bicara lewat mikrofon), pastikan Terminal 1 (`run_server.py`) menyala, lalu di Terminal 2 jalankan:
 ```bash
 python run_cli.py
 ```
 
 ---
 
-## 7. Fitur Opsional: VOICEVOX & RVC
+## 7. Cara Pakai di Discord & Data Runtime
 
-Secara default, `.env.example` menonaktifkan VOICEVOX dan RVC (`false`) sehingga Holo langsung memakai **Edge-TTS** (gratis, ringan, langsung jalan tanpa setup tambahan).
+### Perintah untuk Owner (`DISCORD_OWNER_ID`)
+- **Voice Channel:**
+  - `!join` — Holo masuk ke voice channel tempat kamu berada dan mulai mendengarkan suara kamu.
+  - `!beep` — Tes output audio di voice channel.
+  - `!leave` — Holo keluar dari voice channel.
+- **Jadwal:**
+  - `!add YYYY-MM-DD jenis judul` — Tambah jadwal (contoh: `!add 2026-12-20 exam UTS Kalkulus`).
+  - `!list` — Lihat daftar jadwal aktif.
+  - `!done N` — Tandai jadwal nomor `N` selesai.
+  - `!help` — Lihat daftar command jadwal.
+- **Chat biasa:** Kirim pesan teks biasa di channel atau DM, Holo akan membalas (dan ikut berbicara di VC jika sedang terhubung).
 
-Jika kamu ingin memakai suara kustom:
-1. **VOICEVOX (suara Jepang lebih natural)**:
-   - Install & jalankan VOICEVOX Engine (cek di browser `http://127.0.0.1:50021/docs`).
-   - Di `.env`, ubah `VOICEVOX_ON=true` dan sesuaikan `VOICEVOX_SPEAKER`.
-2. **RVC (ubah suara TTS jadi suara karakter kustom)**:
-   - Jalankan RVC WebUI/API di port `7897`.
-   - Di `.env`, ubah `RVC_ON=true`, lalu isi `RVC_MODEL`, `RVC_INDEX`, dan `RVC_INDEX_DROPDOWN`.
+### Interaksi Teman (`DISCORD_FRIEND_IDS`)
+- Teman yang ID-nya masuk di `DISCORD_FRIEND_IDS` hanya mendapat balasan **teks** (voice channel tetap khusus owner).
+- Bot membalas teman jika: lewat **DM**, **mention** bot, **reply** pesan bot, atau menyebut kata **`holo`** di server.
+- Memori tiap teman dipisahkan otomatis di `data/memories/<user_id>.json` dan terisolasi di `data/longmem.db`.
+
+### Lokasi Data Runtime (`data/`)
+Saat Holo dipakai, semua data pribadi tersimpan otomatis di dalam folder `data/`:
+- `data/memory.json` — Memori jangka pendek & ringkasan percakapan owner.
+- `data/memories/<id>.json` — Memori jangka pendek per teman.
+- `data/longmem.db` — Database memori jangka panjang (SQLite + embedding).
+- `data/schedule.json` — Daftar jadwal owner.
+
+*(Notebook training RVC tersedia di `notebooks/rvc_train_clean.ipynb` jika ingin melatih ulang model suara `.pth` / `.index`).*
 
 ---
 
@@ -178,9 +235,13 @@ Jika kamu ingin memakai suara kustom:
 
 | Masalah | Penyebab & Solusi |
 | :--- | :--- |
-| `opus loaded: False` di macOS | Jalankan `brew install opus`, lalu restart `run_bot.py`. |
-| `ffmpeg was not found` | Install FFmpeg (lihat Langkah 1), lalu tutup & buka ulang terminal. |
+| `DISCORD_TOKEN belum diisi di file .env!` | Belum membuat file `.env` di folder root `Holo-share`, atau nilai `DISCORD_TOKEN=` masih kosong. |
+| `opus loaded: False` di macOS | Jalankan `brew install opus`, lalu restart `python run_bot.py`. |
+| `ffmpeg was not found` | Install FFmpeg (Langkah 1), lalu tutup & buka ulang terminal agar `PATH` terbaca. |
 | Bot online tapi tidak balas chat | Pastikan **Message Content Intent** aktif di Discord Developer Portal, dan `DISCORD_OWNER_ID` di `.env` sudah benar. |
-| `(otaknya lagi nggak nyambung)` | Pastikan `run_server.py` sedang berjalan di Terminal 1 pada port `8000`. |
-| `OpenAI error` / `Ollama error` | Cek `HOLO_PROVIDER` di `.env`. Jika `ollama`, pastikan aplikasi Ollama menyala dan model `qwen3:8b` sudah di-pull. Jika `openai`, pastikan `OPENAI_API_KEY` valid. |
+| `(otaknya lagi nggak nyambung)` | Pastikan `python run_server.py` sedang berjalan di Terminal 1 pada port `8000` (dan `BRAIN_URL` di `.env` sesuai). |
+| `OpenAI error` / `Ollama error` | Cek `HOLO_PROVIDER` di `.env`. Jika `ollama`, pastikan Ollama menyala dan `qwen3:8b` sudah di-pull. Jika `openai`, pastikan `OPENAI_API_KEY` valid. |
+| `[longmem mati...]` di terminal | Ollama belum nyala atau model `nomic-embed-text` belum di-pull (`ollama pull nomic-embed-text`). |
+| `[RVC error, pakai suara TTS biasa]` | RVC WebUI belum jalan di port `7897`, atau `RVC_MODEL` / `RVC_INDEX` / `RVC_INDEX_DROPDOWN` di `.env` tidak cocok dengan file di folder RVC WebUI. |
+| Bot motong omongannya sendiri di VC | Kamu pakai speaker sehingga suara bot masuk mic. Set `BARGE_IN = False` di `holo/discord_bot.py` atau gunakan headphone. |
 | Bot tidak dengar suara di VC | Pastikan `discord.py==2.7.1`, `davey==0.1.4`, dan fork `discord-ext-voice-recv` terinstall sesuai `requirements.txt`. |
