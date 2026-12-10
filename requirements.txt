@@ -1,0 +1,24 @@
+# Web server & HTTP
+fastapi
+uvicorn
+pydantic
+requests
+
+# LLM & Embedding
+ollama
+openai
+
+# Discord Bot + Voice Receive (wajib pakai fork ini untuk decrypt DAVE)
+discord.py==2.7.1
+davey==0.1.4
+git+https://github.com/Florian-85/discord-ext-voice-recv@5f3b5f09b870d671cb9f5d6e9122f772cde7eb64
+
+# Speech-to-Text (STT) & Audio
+faster-whisper
+sounddevice
+numpy
+
+# Text-to-Speech (TTS) & Language Detection
+edge-tts
+pygame
+langdetect

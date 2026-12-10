@@ -1,0 +1,457 @@
+import asyncio
+import os
+import re
+import threading
+import time
+
+import discord
+import numpy as np
+import requests
+from discord.ext import voice_recv
+from faster_whisper.vad import VadOptions, get_speech_timestamps
+
+from holo.config import env_int, env_int_set
+from holo.ears import _transcribe
+from holo.voice import synth_file
+
+
+TOKEN = os.environ.get("DISCORD_TOKEN", "").strip()
+OWNER_ID = env_int("DISCORD_OWNER_ID", 0)
+BRAIN_URL = os.environ.get("BRAIN_URL", "http://127.0.0.1:8000/chat")
+SENTENCE_END = re.compile(r"(?<=[.!?。！？])\s*")
+
+# ID Discord temen yang boleh ngobrol sama Holo (diisi di .env: DISCORD_FRIEND_IDS=123,456)
+FRIEND_IDS = env_int_set("DISCORD_FRIEND_IDS")
+ALLOWED = ({OWNER_ID} if OWNER_ID else set()) | FRIEND_IDS
+
+# Kata pemicu di server. \b = batas kata, jadi "hologram" nggak ikut kepancing.
+NAME_RE = re.compile(r"\bholo+\b", re.IGNORECASE)
+
+# ---------------- HEARING ----------------
+SILENCE_SEC = 0.9      # diem segini lama = lo dianggap selesai ngomong
+MAX_SEC = 30           # batas durasi satu ucapan
+VAD = VadOptions(
+    threshold=0.5,                 # naikin (0.6-0.7) kalau noise masih kebaca, turunin kalau suara pelan kelewat
+    min_speech_duration_ms=200,    # lebih pendek dari ini dianggap bukan ngomong
+    min_silence_duration_ms=300,
+    speech_pad_ms=0,
+)
+MUTE_TAIL = 0.6        # tetap bisu sebentar setelah bot selesai ngomong
+BARGE_IN = True        # True = lo bisa motong omongan bot. Matiin kalau pakai speaker (suara bot bisa kedengeran mic)
+BARGE_SEC = 0.4        # lo harus ngomong segini lama dulu baru bot berhenti (biar batuk/klik nggak ngeganggu) kalo error, ganti ke 0.6
+HALLUCINATIONS = {"thank you", "thanks for watching", "you", "bye", "ご視聴ありがとうございました",
+                  "terima kasih", "terima kasih telah menonton"}
+
+intents = discord.Intents.default()
+intents.message_content = True
+client = discord.Client(intents=intents)
+speak_lock = asyncio.Lock()
+listener_task = None
+turn_task = None        # giliran yang lagi jalan (STT -> otak -> ngomong)
+
+
+# ---------------- STATE MIC ----------------
+class Mic:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.state = "idle"        # idle | thinking (audio dibuang) | speaking (audio dipantau buat interrupt)
+        self.interrupted = False
+        self.mute_until = 0.0
+        self.reset()
+
+    def reset(self):
+        with self.lock:
+            self.chunks = []
+            self.last_packet = 0.0
+
+mic = Mic()
+
+def finish_turn():
+    """Dipanggil tiap giliran selesai. Kalau diinterupsi, audio lo dibiarkan biar jadi giliran berikutnya."""
+    mic.state = "idle"
+    if mic.interrupted:
+        mic.interrupted = False
+    else:
+        mic.mute_until = time.monotonic() + MUTE_TAIL
+        mic.reset()
+
+
+def pcm_to_16k(pcm):
+    """48kHz stereo int16 -> 16kHz mono float32 (format yang diminta Whisper)."""
+    a = np.frombuffer(pcm, dtype=np.int16).reshape(-1, 2).astype(np.float32) / 32768.0
+    mono = a.mean(axis=1)
+    n = len(mono) // 3 * 3
+    return mono[:n].reshape(-1, 3).mean(axis=1)
+
+
+def on_audio(user, data):
+    """Dipanggil dari thread lain tiap ada paket 20ms. Jangan kerjain yang berat di sini."""
+    if not user or user.id != OWNER_ID:
+        return
+    if mic.state == "thinking" or time.monotonic() < mic.mute_until:
+        return
+
+    chunk = pcm_to_16k(data.pcm)
+    with mic.lock:
+        mic.chunks.append(chunk)
+        mic.last_packet = time.monotonic()
+
+
+def take_utterance():
+    """Kalau lo udah selesai ngomong, kembalikan audionya (numpy 16k mono), kalau belum None."""
+    with mic.lock:
+        chunks = list(mic.chunks)
+        last_packet = mic.last_packet
+    if not chunks:
+        return None
+
+    audio = np.concatenate(chunks)
+    speech = get_speech_timestamps(audio, VAD)
+
+    if not speech:
+        with mic.lock:
+            del mic.chunks[:-50]   # cuma noise: sisain ~1 detik terakhir biar awal kata nggak kepotong
+        return None
+
+    # diem = ekor audio tanpa suara + waktu sejak paket terakhir (Discord berhenti kirim kalau hening)
+    silence = (len(audio) - speech[-1]["end"]) / 16000 + (time.monotonic() - last_packet)
+    if silence < SILENCE_SEC and len(audio) / 16000 < MAX_SEC:
+        return None
+    mic.reset()
+    return audio
+
+
+def barge_in_detected():
+    """True kalau lo udah ngomong >= BARGE_SEC selagi bot ngomong."""
+    with mic.lock:
+        chunks = list(mic.chunks)
+    if not chunks:
+        return False
+    audio = np.concatenate(chunks)
+    speech = get_speech_timestamps(audio, VAD)
+    voiced = sum(t["end"] - t["start"] for t in speech) / 16000
+    if voiced >= BARGE_SEC:
+        return True
+    with mic.lock:
+        if len(mic.chunks) > 250:      # ~5 detik tanpa ngomong beneran: buang yang lama
+            del mic.chunks[:-100]
+    return False
+
+
+# ---------------- BRAIN ----------------
+def ask_brain(text, user_id="owner", user_name=""):
+    r = requests.post(BRAIN_URL, json={"text": text, "source": "discord", "speak": False,
+                                       "user_id": user_id, "user_name": user_name}, timeout=600)
+    r.raise_for_status()
+    return r.json()["reply"]
+
+
+def split_message(text, limit=1900):
+    return [text[i:i + limit] for i in range(0, len(text), limit)]
+
+
+async def play_file(vc, path):
+    done = asyncio.Event()
+    loop = asyncio.get_running_loop()
+
+    def after(err):
+        if err:
+            print(f"[VC after error: {err}]")
+        loop.call_soon_threadsafe(done.set)
+
+    try:
+        vc.play(discord.FFmpegPCMAudio(path, options="-vn"), after=after)
+        await done.wait()
+    except Exception as e:
+        print(f"[VC play error: {e}]")
+    finally:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+
+async def speak_in_vc(vc, text):
+    sentences = [s.strip() for s in SENTENCE_END.split(text) if s.strip()]
+    q = asyncio.Queue()
+
+    async def producer():
+        for s in sentences:
+            path = None
+            try:
+                path = await asyncio.to_thread(synth_file, s)
+            except asyncio.CancelledError:
+                if path:
+                    try:
+                        os.remove(path)
+                    except OSError:
+                        pass
+                raise
+            except Exception as e:
+                print(f"[TTS error: {e}]")
+                path = None
+            await q.put(path)
+        await q.put("DONE")
+
+    prod = asyncio.create_task(producer())
+    try:
+        while True:
+            path = await q.get()
+            if path == "DONE":
+                break
+            if path and vc.is_connected():
+                await play_file(vc, path)
+            elif path:
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+        await prod
+    finally:
+        if not prod.done():
+            prod.cancel()
+            try:
+                await prod
+            except asyncio.CancelledError:
+                pass
+        while not q.empty():           # bersihin file suara yang belum sempat diputar
+            leftover = q.get_nowait()
+            if leftover and leftover != "DONE":
+                try:
+                    os.remove(leftover)
+                except OSError:
+                    pass
+
+
+async def speak_reply(vc, text):
+    mic.state = "speaking"
+    async with speak_lock:
+        await speak_in_vc(vc, text)
+
+
+async def speak_only(vc, text):
+    """Buat balasan dari chat teks: ngomong di VC, bisa diinterupsi juga."""
+    try:
+        await speak_reply(vc, text)
+    finally:
+        finish_turn()
+
+
+# ---------------- ALUR SUARA ----------------
+async def handle_utterance(vc, text_channel, audio):
+    mic.state = "thinking"
+    try:
+        text = (await asyncio.to_thread(_transcribe, audio)).strip()
+        if len(text) < 2 or text.strip(".,!? ").lower() in HALLUCINATIONS:
+            return
+        print(f"[STT] {text}")
+        await text_channel.send(f"you said: {text}")
+
+        reply = await asyncio.to_thread(ask_brain, text)
+        for part in split_message(reply):
+            if part.strip():
+                await text_channel.send(part)
+
+        if vc.is_connected() and reply.strip():
+            await speak_reply(vc, reply)
+    except Exception as e:
+        print(f"[voice turn error: {e}]")
+        try:
+            await text_channel.send(f"(otaknya lagi nggak nyambung: {e})")
+        except Exception:
+            pass
+    finally:
+        finish_turn()
+
+
+async def interrupt(vc):
+    """Hentiin Holo di tengah kalimat."""
+    print("[interrupt]")
+    mic.interrupted = True
+    if vc.is_playing():
+        vc.stop()
+    if turn_task and not turn_task.done():
+        turn_task.cancel()
+        await asyncio.wait([turn_task])
+
+
+async def listen_loop(guild, text_channel):
+    global turn_task
+    while True:
+        await asyncio.sleep(0.1)
+        vc = guild.voice_client
+        if not vc or not vc.is_connected():
+            continue
+
+        if turn_task and not turn_task.done():
+            if BARGE_IN and mic.state == "speaking" and await asyncio.to_thread(barge_in_detected):
+                await interrupt(vc)
+            continue
+
+        audio = await asyncio.to_thread(take_utterance)
+        if audio is not None:
+            turn_task = asyncio.create_task(handle_utterance(vc, text_channel, audio))
+
+
+# ---------------- VOICE CHANNEL ----------------
+async def join_voice(message):
+    global listener_task
+    if message.guild is None:
+        await message.channel.send("perintah ini cuma bisa dipakai di server.")
+        return
+    voice = message.author.voice
+    if not voice or not voice.channel:
+        await message.channel.send("masuk ke voice channel dulu ya.")
+        return
+    try:
+        vc = message.guild.voice_client
+        if vc:
+            await vc.move_to(voice.channel)
+        else:
+            vc = await voice.channel.connect(cls=voice_recv.VoiceRecvClient)
+
+        if not hasattr(vc, "listen"):
+            await message.channel.send("aku udah di VC tapi bukan mode dengerin, ketik !leave dulu terus !join lagi.")
+            return
+
+        if not vc.is_listening():
+            vc.listen(voice_recv.BasicSink(on_audio))
+
+        mic.reset()
+        if listener_task and not listener_task.done():
+            listener_task.cancel()
+        listener_task = asyncio.create_task(listen_loop(message.guild, message.channel))
+        await message.channel.send("Okay, I'm in.")
+    except Exception as e:
+        await message.channel.send(f"gagal masuk voice: {e}")
+
+
+async def leave_voice(message):
+    global listener_task
+    if turn_task and not turn_task.done():
+        turn_task.cancel()
+    mic.state = "idle"
+    vc = message.guild.voice_client if message.guild else None
+    if listener_task and not listener_task.done():
+        listener_task.cancel()
+    if vc:
+        try:
+            if hasattr(vc, "stop_listening"):
+                vc.stop_listening()
+        except Exception:
+            pass
+        await vc.disconnect()
+        await message.channel.send("bye byee")
+    else:
+        await message.channel.send("aku lagi nggak ada di voice channel.")
+
+
+def _load_opus():
+    if discord.opus.is_loaded():
+        return
+    candidates = [
+        os.path.join(os.path.dirname(discord.__file__), "bin", "libopus-0.x64.dll"),
+        "/opt/homebrew/lib/libopus.dylib",
+        "/usr/local/lib/libopus.dylib",
+        "libopus.0.dylib",
+        "libopus.so.0",
+    ]
+    for lib in candidates:
+        try:
+            discord.opus.load_opus(lib)
+            if discord.opus.is_loaded():
+                return
+        except OSError:
+            continue
+
+
+@client.event
+async def on_ready():
+    _load_opus()
+    print(f"Logged in as {client.user}")
+    print("opus loaded:", discord.opus.is_loaded())
+
+
+@client.event
+async def on_message(message):
+    global turn_task
+    if message.author.bot or message.author.id not in ALLOWED:
+        return
+
+    text = message.content.strip()
+    if not text:
+        return
+
+    is_owner = message.author.id == OWNER_ID
+
+    # temen: DM = selalu bales, server = kalau di-mention / disebut namanya / di-reply
+    if not is_owner:
+        in_dm = message.guild is None
+        mentioned = client.user in message.mentions
+        named = bool(NAME_RE.search(text))
+        replied = False
+        if message.reference and message.reference.resolved is not None:
+            replied = getattr(message.reference.resolved, "author", None) == client.user
+        if not (in_dm or mentioned or named or replied):
+            return
+        text = re.sub(rf"<@!?{client.user.id}>", "", text).strip()
+        if not text:
+            return
+        try:
+            async with message.channel.typing():
+                reply = await asyncio.to_thread(
+                    ask_brain, text, str(message.author.id), message.author.display_name)
+        except Exception as e:
+            await message.channel.send(f"(otaknya lagi nggak nyambung: {e})")
+            return
+        for part in split_message(reply):
+            if part.strip():
+                await message.channel.send(part)
+        return
+
+    # ---- owner: sama kayak sebelumnya ----
+    low = text.lower()
+    if low == "!join":
+        await join_voice(message)
+        return
+    if low == "!leave":
+        await leave_voice(message)
+        return
+    if low == "!beep":
+        vc = message.guild.voice_client if message.guild else None
+        if vc and vc.is_connected():
+            if vc.is_playing():
+                vc.stop()
+            vc.play(discord.FFmpegPCMAudio("sine=frequency=440:duration=3", before_options="-f lavfi"))
+        return
+
+    if text.startswith("!"):
+        text = "/" + text[1:]
+
+    try:
+        async with message.channel.typing():
+            reply = await asyncio.to_thread(ask_brain, text)
+    except Exception as e:
+        await message.channel.send(f"(otaknya lagi nggak nyambung: {e})")
+        return
+
+    for part in split_message(reply):
+        if part.strip():
+            await message.channel.send(part)
+
+    vc = message.guild.voice_client if message.guild else None
+    if vc and vc.is_connected() and reply.strip() and not text.startswith("/"):
+        if not (turn_task and not turn_task.done()):
+            turn_task = asyncio.create_task(speak_only(vc, reply))
+
+
+def main():
+    if not TOKEN:
+        raise SystemExit("DISCORD_TOKEN belum diisi di file .env!")
+    if not OWNER_ID:
+        print("[warning] DISCORD_OWNER_ID belum diisi di .env — bot tidak akan merespons owner.")
+    client.run(TOKEN)
+
+
+if __name__ == "__main__":
+    main()

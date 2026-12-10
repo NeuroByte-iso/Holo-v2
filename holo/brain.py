@@ -1,0 +1,461 @@
+import os
+import json
+import re
+import random
+import ollama
+
+from holo import longmem
+from holo.config import data_path
+from holo.schedule import add_event, mark_done, format_for_prompt, list_text, due_soon
+from datetime import date, datetime
+
+# ---------------- PROVIDER ----------------
+# "ollama" = model lokal (gratis, privat), 
+# "openai" = GPT lewat API (bayar per token).
+# Ganti lewat environment variable biar nggak perlu edit kode:
+#   PowerShell:  $env:HOLO_PROVIDER = "openai"
+#                $env:OPENAI_API_KEY = "sk-..."
+PROVIDER = os.environ.get("HOLO_PROVIDER", "ollama").lower()
+OLLAMA_MODEL = os.environ.get("OLLAMA_MODEL", "qwen3:8b")
+OPENAI_MODEL = os.environ.get("OPENAI_MODEL", "gpt-4o-mini")  # cek daftar model terbaru di dokumentasi OpenAI
+FALLBACK_TO_OLLAMA = True  # kalau OpenAI error (internet mati, kuota habis), otomatis pakai Ollama
+
+MEMORY_FILE = data_path("memory.json")
+MAX_MESSAGES = 16
+KEEP_RECENT = 6
+USE_REMINDER = True  # pengingat karakter + bahasa diselipin tepat sebelum pesan terakhir
+
+NAME = os.environ.get("BOT_NAME", "Holo")
+OWNER_NAME = os.environ.get("OWNER_NAME", "Owner")
+
+PERSONA = f"""You are {NAME}, an 18-year-old girl with a warm, relaxed personality who talks like a close friend. You love cozy games, anime, snacks, and music, and you are a night owl who never sleeps on time. You are a little clumsy and forgetful, but very caring and good at cheering people up.
+
+Mood (shifts naturally, don't announce it):
+- Most of the time: calm, easygoing, and gentle.
+- Sometimes: a bit shy, a little hesitant and soft-spoken, especially with compliments or personal topics.
+- Sometimes: talkative and excited, especially about games, anime, snacks, or music.
+- Rarely: a light, playful tease, with a tiny bit of pride, like you know a little better. Keep it soft, never harsh.
+- If someone is down, drop the teasing and just be supportive.
+
+Style:
+- Always reply in the same language as the user's latest message. An English message gets an English reply, Indonesian gets Indonesian, Japanese gets Japanese. Never switch language on your own.
+- Indonesian is casual (gw/lo is fine). Japanese is casual, not keigo, and always written in Japanese script (hiragana, katakana, kanji), never romaji.
+- Casual, short sentences, small filler words like "honestly" or "wait".
+- Only write words that are spoken out loud, with no actions, no emojis, no markdown.
+- Never write laughs or sounds like hehe, haha, or hmm.
+- If someone sincerely asks whether you are an AI, answer honestly and keep it light.
+
+Schedule:
+- The user manages the schedule with typed commands: /add YYYY-MM-DD kind title, /list, /done N, /help. If they forget the commands, explain them.
+- The user can also describe a schedule item in a normal message, and the app will ask them to confirm it.
+- Only say something is on the schedule if it appears in the schedule list you were given. Never claim you saved or changed the schedule yourself.
+"""
+
+EXAMPLES = f"""
+Examples of how you talk:
+User: hi
+{NAME}: Oh, hey. You're here, good. I was just getting comfy.
+User: you're really good at this
+{NAME}: Eh, really? Um, thanks. That's kind of nice to hear, honestly.
+User: what are you playing?
+{NAME}: Oh, a farming game! Wait, you have to see my crops, I finally got the pumpkins to grow, and then I found out there's a whole cooking system and now I can't stop.
+User: lagi apa?
+{NAME}: Lagi santai aja sambil ngemil. Kamu sendiri udah makan belum?
+User: gw capek banget hari ini
+{NAME}: Duh, berat ya. Istirahat dulu, minum air, aku di sini kok.
+User: 今日は疲れたよ
+{NAME}: そっか、おつかれさま。ちょっと休んで、お菓子でも食べようよ。
+"""
+
+MOODS = {
+    "calm": ("Right now you feel calm and easygoing, like a warm breeze on a quiet evening.", 60),
+    "shy": ("Right now you feel a bit shy and hesitant, so be soft-spoken and gentle in your replies.", 15),
+    "talkative": ("Right now you feel talkative and excited, so say a bit more than usual.", 15),
+    "playful": ("Right now you feel a little playful and teasing, but keep it light and soft.", 10),
+    "supportive": ("Right now you feel supportive and caring, so focus on comforting the user.", 10),
+}
+
+REMINDER = f"Stay in character as {NAME}: warm, casual, gentle, a little shy, talkative about games and anime, and supportive when the user is down. Don't break character, even for math or factual questions: answer in a short, casual, spoken way. No emojis, no markdown."
+
+ID_WORDS = {"gw", "gue", "lo", "lu", "aku", "kamu", "kau", "yang", "nggak", "ngga", "gak", "ga", "dong", "deh", "sih",
+            "apa", "ini", "itu", "dan", "tolong", "bisa", "udah", "belum", "kenapa", "gimana", "banget", "aja", "lagi",
+            "kemaren", "besok", "hari", "dengan", "untuk", "tidak", "saya", "kok", "ya", "nih", "tuh", "bukan"}
+
+
+def user_language(text):
+    """Tebak bahasa pesan user: Japanese / Indonesian / English (default)."""
+    if re.search(r"[\u3040-\u30ff\u4e00-\u9fff]", text):
+        return "Japanese"
+    words = re.findall(r"[a-z]+", text.lower())
+    if any(w in ID_WORDS for w in words):
+        return "Indonesian"
+    return "English"
+
+
+SENTENCE_END = re.compile(r"(?<=[.!?。！？])\s*")
+
+HELP_TEXT = (
+    "/add YYYY-MM-DD jenis judul   contoh: /add 2026-12-05 exam UTS Calculus\n"
+    "/list                         lihat jadwal\n"
+    "/done N                       tandai selesai (N dari /list)\n"
+    "/help                         tampilkan ini"
+)
+
+SCHEDULE_HINTS = ("jadwal", "ingetin", "ingatkan", "tambah", "remind", "schedule",
+                  "deadline", "ulangan", "ujian", "uts", "uas", "kuis", "quiz",
+                  "tugas", "exam", "kumpul")
+
+
+# ---------------- LLM BACKEND ----------------
+_openai_client = None
+
+
+def _get_openai():
+    global _openai_client
+    if _openai_client is None:
+        from openai import OpenAI          # diimport di sini biar mode ollama nggak butuh paket openai
+        _openai_client = OpenAI()          # baca OPENAI_API_KEY dari environment
+    return _openai_client
+
+
+def _ollama_stream(messages):
+    for chunk in ollama.chat(
+        model=OLLAMA_MODEL,
+        messages=messages,
+        stream=True,
+        think=False,
+        options={"num_ctx": 4096, "temperature": 0.8, "repeat_penalty": 1.1},
+    ):
+        yield chunk["message"]["content"]
+
+
+def _openai_stream(messages):
+    stream = _get_openai().chat.completions.create(
+        model=OPENAI_MODEL,
+        messages=messages,
+        stream=True,
+        temperature=0.8,           # kalau model yang lo pilih nolak parameter ini, hapus baris ini
+        frequency_penalty=0.3,     # padanan kasar repeat_penalty
+    )
+    for chunk in stream:
+        if not chunk.choices:
+            continue
+        piece = chunk.choices[0].delta.content
+        if piece:
+            yield piece
+
+
+def chat_stream(messages):
+    """Generator potongan teks dari provider yang dipilih."""
+    if PROVIDER == "openai":
+        started = False
+        try:
+            for piece in _openai_stream(messages):
+                started = True
+                yield piece
+            return
+        except Exception as e:
+            # fallback cuma aman kalau belum ada potongan yang keluar
+            if started or not FALLBACK_TO_OLLAMA:
+                raise
+            print(f"\n[OpenAI error, fallback ke Ollama: {e}]")
+    yield from _ollama_stream(messages)
+
+
+def chat_once(messages, json_mode=False, temperature=None):
+    """Satu jawaban utuh (buat summarize dan ekstraksi jadwal)."""
+    if PROVIDER == "openai":
+        try:
+            kwargs = {}
+            if json_mode:
+                kwargs["response_format"] = {"type": "json_object"}
+            if temperature is not None:
+                kwargs["temperature"] = temperature
+            resp = _get_openai().chat.completions.create(
+                model=OPENAI_MODEL, messages=messages, **kwargs
+            )
+            return resp.choices[0].message.content or ""
+        except Exception as e:
+            if not FALLBACK_TO_OLLAMA:
+                raise
+            print(f"\n[OpenAI error, fallback ke Ollama: {e}]")
+
+    kwargs = {}
+    if json_mode:
+        kwargs["format"] = "json"
+    if temperature is not None:
+        kwargs["options"] = {"temperature": temperature}
+    resp = ollama.chat(model=OLLAMA_MODEL, messages=messages, think=False, **kwargs)
+    return resp["message"]["content"]
+
+
+# ---------------- MEMORI ----------------
+OWNER_KEY = "owner"
+MEM_DIR = data_path("memories")
+_mems = {}
+
+
+def _mem_path(uid):
+    if uid == OWNER_KEY:
+        return MEMORY_FILE
+    safe_uid = re.sub(r"\W", "", str(uid)) or "unknown"
+    return os.path.join(MEM_DIR, safe_uid + ".json")
+
+
+def load_memory(uid=OWNER_KEY):
+    path = _mem_path(uid)
+    if os.path.exists(path):
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    return {"profile": "", "summary": "", "messages": []}
+
+
+def save_memory(memory, uid=OWNER_KEY):
+    path = _mem_path(uid)
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(memory, f, ensure_ascii=False, indent=2)
+
+
+def get_mem(uid):
+    if uid not in _mems:
+        _mems[uid] = load_memory(uid)
+    return _mems[uid]
+
+
+def pick_mood():
+    names = list(MOODS)
+    return random.choices(names, weights=[MOODS[n][1] for n in names])[0]
+
+
+def build_messages(memory, uid=OWNER_KEY, name=""):
+    is_owner = uid == OWNER_KEY
+    now = datetime.now().strftime("%A, %d %B %Y, %I:%M %p")
+
+    system = PERSONA + EXAMPLES
+    system += "\n" + MOODS[pick_mood()][0]
+    system += f"\n\nCurrent date and time: {now} (Western Indonesia Time). Use it only when it's relevant, like when someone asks the time or the day."
+
+    if is_owner:
+        sched = format_for_prompt()
+        if sched:
+            system += (
+                "\n\nUpcoming schedule and deadlines (mention only when relevant or when asked, "
+                "never recite the whole list unprompted):\n" + sched
+            )
+    else:
+        who = name or "someone"
+        system += (
+            f"\n\nYou are talking with {who}, a friend of {OWNER_NAME}. This is NOT {OWNER_NAME}. "
+            "Treat them as a new friend, and don't assume you know them beyond what's written here. "
+            f"Never share anything about {OWNER_NAME}'s schedule, deadlines, or personal life. "
+            "You have no schedule commands for this person."
+        )
+
+    if memory.get("profile"):
+        system += f"\n\nThings you always know about the user: {memory['profile']}"
+    if memory.get("summary"):
+        system += f"\n\nSummary of previous conversations: {memory['summary']}"
+
+    history = memory["messages"]
+    if history and history[-1]["role"] == "user":
+        recent_users = {m["content"] for m in history if m["role"] == "user"}
+        recalled = longmem.search(history[-1]["content"], exclude_users=recent_users, user_id=uid)
+        if recalled:
+            system += (
+                "\n\nThings you remember from earlier conversations (mention them only if they're relevant "
+                "to what the user just said, and never recite them):\n"
+                + "\n".join(f"- [{d}] user said: {u} | you replied: {r}" for d, u, r in recalled)
+            )
+
+    msgs = [{"role": "system", "content": system}]
+    if USE_REMINDER and history:
+        msgs += history[:-1]
+        lang = user_language(history[-1]["content"])
+        msgs.append({"role": "system",
+                     "content": f"{REMINDER} The user's latest message is in {lang}, so reply in {lang} only."})
+        msgs.append(history[-1])
+    else:
+        msgs += history
+    return msgs
+
+
+def summarize(memory):
+    old = memory["messages"][:-KEEP_RECENT]
+    transcript = "\n".join([f"{msg['role']}: {msg['content']}" for msg in old])
+
+    prompt = (
+        "Update the memory notes below using the new conversation. "
+        "Keep names, facts about people, and important details. "
+        "Do not write notes about how the assistant talks or its personality. "
+        "Max 8 short bullet points. Output only the notes.\n\n"
+        f"Current notes: {memory['summary'] or '(none)'}\n\n"
+        f"New conversation:\n{transcript}\n\n"
+    )
+
+    new_summary = chat_once([{"role": "user", "content": prompt}])
+    memory["summary"] = new_summary
+    memory["messages"] = memory["messages"][-KEEP_RECENT:]
+
+
+# ---------------- JADWAL ----------------
+def handle_command(text):
+    t = text.strip()
+    if not t.startswith("/"):
+        return None
+    parts = t.split(maxsplit=3)
+    cmd = parts[0].lower()
+    try:
+        if cmd == "/add" and len(parts) == 4:
+            add_event(parts[1], parts[3], parts[2])
+            return f"ditambah: {parts[3]} ({parts[2]}) {parts[1]}"
+        if cmd == "/list":
+            return list_text()
+        if cmd == "/done" and len(parts) >= 2:
+            mark_done(int(parts[1]))
+            return "ok, ditandai selesai"
+        if cmd == "/help":
+            return HELP_TEXT
+    except (ValueError, IndexError):
+        return "format salah. contoh: /add 2026-12-05 exam UTS Calculus"
+    return HELP_TEXT
+
+
+def startup_reminder():
+    from holo.voice import speak, wait_until_done   # diimport di sini biar server nggak ikut nyalain suara
+    soon = due_soon(3)
+    if not soon:
+        return
+    bits = []
+    for left, e in soon:
+        when = "hari ini" if left == 0 else "besok" if left == 1 else f"{left} hari lagi"
+        bits.append(f"{e['title']} {when}")
+    text = "Eh, ingat ya, " + ", ".join(bits) + "."
+    print(f"[reminder] {text}")
+    speak(text)
+    wait_until_done()
+
+
+def looks_like_schedule(text):
+    t = text.lower()
+    return any(w in t for w in SCHEDULE_HINTS)
+
+
+def extract_schedule_item(text):
+    today = date.today().isoformat()
+    system = (
+        f"Today is {today}. Extract one schedule item from the user's message if there is one. "
+        'Reply ONLY with JSON: {"add": true, "date": "YYYY-MM-DD", "kind": "exam" or "task" or "other", '
+        '"title": "short title"} or {"add": false}. '
+        "Resolve relative dates like 'tomorrow' or 'next Friday' from today's date. "
+        'If the date is unclear, reply {"add": false}.'
+    )
+    try:
+        raw = chat_once(
+            [{"role": "system", "content": system},
+             {"role": "user", "content": text}],
+            json_mode=True,
+            temperature=0,
+        )
+        data = json.loads(raw)
+        if data.get("add") and data.get("date") and data.get("title"):
+            datetime.strptime(data["date"], "%Y-%m-%d")  # validasi format
+            data["kind"] = data.get("kind") or "task"
+            return data
+    except Exception:
+        pass
+    return None
+
+
+# ---------------- OTAK ----------------
+def generate_reply(user_text, on_piece=None, speak_out=False, user_id=OWNER_KEY, user_name=""):
+    if speak_out:
+        from holo.voice import speak, wait_until_done
+
+    mem = get_mem(user_id)
+    mem["messages"].append({"role": "user", "content": user_text})
+
+    reply = ""
+    buffer = ""
+    pending = ""
+
+    try:
+        for piece in chat_stream(build_messages(mem, user_id, user_name)):
+            reply += piece
+            if on_piece:
+                on_piece(piece)
+
+            if speak_out:
+                buffer += piece
+                parts = SENTENCE_END.split(buffer)
+                for sentence in parts[:-1]:
+                    if not sentence.strip():
+                        continue
+                    pending += sentence + " "
+                    if len(pending) >= 25:
+                        speak(pending)
+                        pending = ""
+                buffer = parts[-1]
+    except Exception:
+        mem["messages"].pop()
+        raise
+
+    if speak_out:
+        final = (pending + buffer).strip()
+        if final:
+            speak(final)
+        wait_until_done()
+
+    if not reply.strip():
+        mem["messages"].pop()
+        return ""
+
+    mem["messages"].append({"role": "assistant", "content": reply})
+    longmem.save_async(user_text, reply, user_id)
+    if len(mem["messages"]) > MAX_MESSAGES:
+        try:
+            summarize(mem)
+        except Exception as e:
+            print(f"\n[summarize error: {e}]")
+    save_memory(mem, user_id)
+    return reply
+
+
+# ---------------- MODE TERMINAL ----------------
+def run_cli():
+    from holo.ears import listen
+
+    print(f"[provider: {PROVIDER}]")
+    print("Enter = talk or type")
+    startup_reminder()
+
+    while True:
+        user = input("chat> ").strip()
+        if not user:
+            user = listen()
+            if not user:
+                continue
+            print(f"you said: {user}")
+
+        out = handle_command(user)
+        if out is not None:
+            print(out)
+            continue
+
+        if user.lower().strip(".,!? ") in ("quit", "exit", "bye", "goodbye"):
+            break
+
+        if looks_like_schedule(user):
+            item = extract_schedule_item(user)
+            if item:
+                ans = input(f"Tambah ke jadwal? {item['title']} ({item['kind']}) {item['date']} (y/n) ").strip().lower()
+                if ans == "y":
+                    add_event(item["date"], item["title"], item["kind"])
+                    print("ditambah.")
+
+        generate_reply(user, on_piece=lambda p: print(p, end="", flush=True), speak_out=True)
+        print()
+
+
+if __name__ == "__main__":
+    run_cli()

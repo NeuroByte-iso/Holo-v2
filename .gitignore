@@ -1,0 +1,20 @@
+__pycache__/
+*.pyc
+.venv/
+venv/
+.env
+.DS_Store
+*.zip
+
+# Audio & media sementara
+*.wav
+*.mp3
+*.mp4
+
+# Data runtime (memori & jadwal pribadi)
+data/*
+!data/.gitkeep
+memory.json
+longmem.db
+schedule.json
+memories/
