@@ -173,8 +173,8 @@ async def play_file(vc, path):
         except OSError:
             pass
 
+# kalo ganggu, ganti si MIN_CHUNK_CHARS ke 15-20
 MIN_CHUNK_CHARS = 25
-
 
 def merge_short(sentences, min_len=MIN_CHUNK_CHARS):
     out, buf = [], ""
@@ -191,7 +191,7 @@ def merge_short(sentences, min_len=MIN_CHUNK_CHARS):
     return out
 
 async def speak_in_vc(vc, text):
-    sentences = [s.strip() for s in SENTENCE_END.split(text) if s.strip()]
+    sentences = merge_short([s.strip() for s in SENTENCE_END.split(text) if s.strip()])
     q = asyncio.Queue()
 
     async def producer():
