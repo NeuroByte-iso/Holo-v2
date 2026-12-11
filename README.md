@@ -66,3 +66,18 @@ Ringkasnya:
 - `!list` — Lihat daftar jadwal
 - `!done N` — Tandai jadwal nomor `N` selesai
 - `!help` — Lihat daftar command jadwal
+
+
+## Bagian Tools
+- Upload Slide-DataStructures-W7.pptx → "udah kubaca: ... (42 potongan)" → lalu !study dan tanya "jelasin perbedaan AVL sama red-black tree menurut slide itu".
+- Tempel link artikel + "rangkumin ini dong".
+- Foto soal Calculus + "kerjain soal ini step by step", lanjut tanya "kenapa langkah 2 begitu?" (deskripsi gambar diingat 5 giliran).
+
+Quick Reminder:
+- Web: cuma ~5000 karakter pertama per halaman yang dibaca, dan situs yang isinya dirender JavaScript (SPA) bisa hasilnya kosong. Alamat jaringan lokal (localhost, 192.168.x.x) sengaja diblokir.
+- PDF scan: nggak ada teks yang bisa diekstrak, jadi kirim halamannya sebagai foto saja.
+- Vision di laptop: panggilan pertama lambat karena model dimuat, dan qwen3 mungkin perlu dimuat ulang setelahnya (keep_alive=0 sengaja dipakai supaya VRAM langsung kosong).
+- Tuning RAG: kalau Holo sering ngutip bagian yang nggak nyambung, naikin DOC_MIN_SCORE di .env (misal 0.6). Kalau jarang nemu isi file, turunin (0.5).
+- Provider OpenAI: embedding dan vision tetap lewat Ollama, jadi Ollama harus nyala.
+- Semua file upload disimpan di data/uploads/ (sudah ke-ignore Git lewat data/*).
+- CLI (run_cli.py) belum bisa upload file atau gambar, baru lewat Discord.

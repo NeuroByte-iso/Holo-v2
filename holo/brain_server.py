@@ -1,3 +1,4 @@
+import os
 import queue
 import threading
 
@@ -5,10 +6,10 @@ from fastapi import FastAPI
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
-from holo import brain
+from holo import brain, tools
 
 app = FastAPI()
-turn_lock = threading.Lock() 
+turn_lock = threading.Lock()
 
 
 class ChatIn(BaseModel):
@@ -17,12 +18,18 @@ class ChatIn(BaseModel):
     speak: bool = False
     user_id: str = "owner"
     user_name: str = ""
+    images: list[str] = []      # base64; cuma dipakai kalau user_id == "owner"
 
 
-def run_turn(text, speak, on_piece=None, user_id="owner", user_name=""):
+class IngestIn(BaseModel):
+    path: str
+    name: str = ""
+
+
+def run_turn(text, speak, on_piece=None, user_id="owner", user_name="", images=None):
     with turn_lock:
         return brain.generate_reply(text, on_piece=on_piece, speak_out=speak,
-                                    user_id=user_id, user_name=user_name)
+                                    user_id=user_id, user_name=user_name, images=images)
 
 
 @app.post("/chat")
@@ -30,11 +37,13 @@ def chat(body: ChatIn):
     text = body.text.strip()
     if not text:
         return {"reply": ""}
-    if body.user_id == "owner":                     # command jadwal cuma buat lo
+    if body.user_id == "owner":                     # command jadwal & tools cuma buat lo
         cmd = brain.handle_command(text)
         if cmd is not None:
             return {"reply": cmd}
-    return {"reply": run_turn(text, body.speak, user_id=body.user_id, user_name=body.user_name)}
+    images = body.images if body.user_id == "owner" else None
+    return {"reply": run_turn(text, body.speak, user_id=body.user_id,
+                              user_name=body.user_name, images=images)}
 
 
 @app.post("/chat_stream")
@@ -52,13 +61,14 @@ def chat_stream(body: ChatIn):
                 yield cmd
             return StreamingResponse(one(), media_type="text/plain; charset=utf-8")
 
+    images = body.images if body.user_id == "owner" else None
     q = queue.Queue()
     DONE = object()
 
     def worker():
         try:
             run_turn(text, body.speak, on_piece=q.put,
-                     user_id=body.user_id, user_name=body.user_name)
+                     user_id=body.user_id, user_name=body.user_name, images=images)
         except Exception as e:
             q.put(f"\n[error: {e}]")
         finally:
@@ -74,3 +84,17 @@ def chat_stream(body: ChatIn):
             yield item
 
     return StreamingResponse(gen(), media_type="text/plain; charset=utf-8")
+
+
+@app.post("/ingest")
+def ingest(body: IngestIn):
+    """Baca file yang sudah disimpan di data/uploads. Nggak pegang turn_lock biar chat tetap jalan."""
+    path = os.path.realpath(body.path)
+    if not path.startswith(os.path.realpath(tools.UPLOAD_DIR) + os.sep):
+        return {"reply": "path nggak valid."}
+    name = body.name or os.path.basename(path)
+    try:
+        _, n = tools.ingest_file(path, name)
+        return {"reply": f"udah kubaca: {name} ({n} potongan). tanya aja soal isinya."}
+    except Exception as e:
+        return {"reply": f"gagal baca file {name}: {e}"}

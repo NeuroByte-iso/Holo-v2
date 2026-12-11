@@ -22,3 +22,10 @@ numpy
 edge-tts
 pygame
 langdetect
+
+# Tools (web, file, gambar)
+beautifulsoup4
+pypdf
+python-docx
+python-pptx
+Pillow

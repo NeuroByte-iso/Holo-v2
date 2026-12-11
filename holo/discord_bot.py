@@ -14,12 +14,18 @@ from holo.config import env_int, env_int_set
 from holo.ears import _transcribe
 from holo.voice import synth_file
 from holo.schedule import reminders_to_send, mark_reminded, reminder_text
+from holo.tools import prep_image, SUPPORTED_DOCS, UPLOAD_DIR
 
 
 TOKEN = os.environ.get("DISCORD_TOKEN", "").strip()
 OWNER_ID = env_int("DISCORD_OWNER_ID", 0)
 BRAIN_URL = os.environ.get("BRAIN_URL", "http://127.0.0.1:8000/chat")
 SENTENCE_END = re.compile(r"(?<=[.!?。！？])\s*")
+
+INGEST_URL = BRAIN_URL.removesuffix("/chat") + "/ingest"
+IMAGE_EXT = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
+DEFAULT_IMAGE_TEXT = "Tolong lihat gambar ini dan jelasin."
+MAX_UPLOAD = 20 * 1024 * 1024
 
 # ID Discord temen yang boleh ngobrol sama Holo (diisi di .env: DISCORD_FRIEND_IDS=123,456)
 FRIEND_IDS = env_int_set("DISCORD_FRIEND_IDS")
@@ -142,12 +148,44 @@ def barge_in_detected():
 
 
 # ---------------- BRAIN ----------------
-def ask_brain(text, user_id="owner", user_name=""):
-    r = requests.post(BRAIN_URL, json={"text": text, "source": "discord", "speak": False,
-                                       "user_id": user_id, "user_name": user_name}, timeout=600)
+def ask_brain(text, user_id="owner", user_name="", images=None):
+     r = requests.post(BRAIN_URL, json={"text": text, "source": "discord", "speak": False,
+                                       "user_id": user_id, "user_name": user_name,
+                                       "images": images or []}, timeout=600)
+     r.raise_for_status()
+     return r.json()["reply"]
+
+def ingest_via_brain(path, name):
+    r = requests.post(INGEST_URL, json={"path": path, "name": name}, timeout=600)
     r.raise_for_status()
     return r.json()["reply"]
 
+
+async def handle_attachments(message):
+    """Gambar -> base64 (dikembalikan). Dokumen -> disimpan lalu dibaca server. Return list gambar."""
+    images = []
+    for att in message.attachments:
+        ext = os.path.splitext(att.filename)[1].lower()
+        is_img = (att.content_type or "").startswith("image/") or ext in IMAGE_EXT
+        if att.size > MAX_UPLOAD:
+            await message.channel.send(f"{att.filename} kegedean (maks 20 MB).")
+            continue
+        try:
+            if is_img:
+                images.append(await asyncio.to_thread(prep_image, await att.read()))
+            elif ext in SUPPORTED_DOCS:
+                safe = re.sub(r"[^\w.\-]", "_", att.filename)
+                path = os.path.join(UPLOAD_DIR, f"{int(time.time())}_{safe}")
+                with open(path, "wb") as f:
+                    f.write(await att.read())
+                async with message.channel.typing():
+                    msg = await asyncio.to_thread(ingest_via_brain, path, att.filename)
+                await message.channel.send(msg)
+            else:
+                await message.channel.send(f"{att.filename}: format ini belum didukung.")
+        except Exception as e:
+            await message.channel.send(f"gagal proses {att.filename}: {e}")
+    return images
 
 def split_message(text, limit=1900):
     return [text[i:i + limit] for i in range(0, len(text), limit)]
@@ -424,7 +462,7 @@ async def on_message(message):
         return
 
     text = message.content.strip()
-    if not text:
+    if not text and not message.attachments:
         return
 
     is_owner = message.author.id == OWNER_ID
@@ -453,6 +491,12 @@ async def on_message(message):
             if part.strip():
                 await message.channel.send(part)
         return
+
+    images = await handle_attachments(message)
+    if not text:
+        if not images:
+            return
+        text = DEFAULT_IMAGE_TEXT
 
     # ---- owner: sama kayak sebelumnya ----
     low = text.lower()
