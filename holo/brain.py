@@ -137,7 +137,7 @@ def _ollama_stream(messages):
         messages=messages,
         stream=True,
         think=False,
-        options={"num_ctx": 4096, "temperature": 0.8, "repeat_penalty": 1.1},
+        options={"num_ctx": 8192, "temperature": 0.8, "repeat_penalty": 1.1},
     ):
         yield chunk["message"]["content"]
 
@@ -250,10 +250,14 @@ def set_mode(mode, uid = OWNER_KEY):
 
 def build_messages(memory, uid=OWNER_KEY, name=""):
     is_owner = uid == OWNER_KEY
+    study = is_owner and memory.get("mode") == "study"
     now = datetime.now().strftime("%A, %d %B %Y, %I:%M %p")
 
-    system = PERSONA + EXAMPLES
-    system += "\n" + MOODS[pick_mood()][0]
+    if study:
+        system = PERSONA + STUDY_RULES
+    else:
+        system = PERSONA + EXAMPLES
+        system += "\n" + MOODS[pick_mood()][0]
     system += f"\n\nCurrent date and time: {now} (Western Indonesia Time). Use it only when it's relevant, like when someone asks the time or the day."
 
     if is_owner:
@@ -292,8 +296,9 @@ def build_messages(memory, uid=OWNER_KEY, name=""):
     if USE_REMINDER and history:
         msgs += history[:-1]
         lang = user_language(history[-1]["content"])
+        base = STUDY_REMINDER if study else REMINDER
         msgs.append({"role": "system",
-                     "content": f"{REMINDER} The user's latest message is in {lang}, so reply in {lang} only."})
+                     "content": f"{base} The user's latest message is in {lang}, so reply in {lang} only."})
         msgs.append(history[-1])
     else:
         msgs += history
@@ -334,6 +339,14 @@ def handle_command(text):
         if cmd == "/done" and len(parts) >= 2:
             mark_done(int(parts[1]))
             return "ok, ditandai selesai"
+        if cmd == "/study":
+            set_mode("study")
+            return "study mode ON. tanya soal kuliah apa aja, nanti aku jawab lengkap."
+        if cmd == "/chat":
+            set_mode("chat")
+            return "balik ke mode ngobrol santai."
+        if cmd == "/mode":
+            return f"mode sekarang: {get_mode()}"
         if cmd == "/help":
             return HELP_TEXT
     except (ValueError, IndexError):
