@@ -240,6 +240,13 @@ def pick_mood():
     names = list(MOODS)
     return random.choices(names, weights=[MOODS[n][1] for n in names])[0]
 
+def get_mode(uid = OWNER_KEY):
+    return get_mem(uid).get("mode", "chat")
+
+def set_mode(mode, uid = OWNER_KEY):
+    mem = get_mem(uid)
+    mem["mode"] = mode
+    save_memory(mem, uid)
 
 def build_messages(memory, uid=OWNER_KEY, name=""):
     is_owner = uid == OWNER_KEY
