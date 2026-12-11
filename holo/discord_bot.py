@@ -13,6 +13,7 @@ from faster_whisper.vad import VadOptions, get_speech_timestamps
 from holo.config import env_int, env_int_set
 from holo.ears import _transcribe
 from holo.voice import synth_file
+from holo.schedule import reminders_to_send, mark_reminded, reminder_text
 
 
 TOKEN = os.environ.get("DISCORD_TOKEN", "").strip()
@@ -48,6 +49,8 @@ client = discord.Client(intents=intents)
 speak_lock = asyncio.Lock()
 listener_task = None
 turn_task = None        # giliran yang lagi jalan (STT -> otak -> ngomong)
+REMIND_CHECK_SEC = env_int("REMIND_CHECK_SEC", 1800)   # cek jadwal tiap 30 menit
+reminder_task = None
 
 
 # ---------------- STATE MIC ----------------
@@ -364,12 +367,38 @@ def _load_opus():
         except OSError:
             continue
 
+async def reminder_loop():
+    global turn_task
+    await client.wait_until_ready()
+    while not client.is_closed():
+        try:
+            items = await asyncio.to_thread(reminders_to_send)
+            if items and OWNER_ID:
+                text = reminder_text(items)
+                user = client.get_user(OWNER_ID) or await client.fetch_user(OWNER_ID)
+                await user.send(text)
+                await asyncio.to_thread(mark_reminded, [i[2] for i in items])
+                print(f"[reminder] {text}")
+
+                # kalau lagi di VC dan Holo nggak lagi ngomong, ingetin lewat suara juga
+                if turn_task is None or turn_task.done():
+                    for g in client.guilds:
+                        vc = g.voice_client
+                        if vc and vc.is_connected():
+                            turn_task = asyncio.create_task(speak_only(vc, text))
+                            break
+        except Exception as e:
+            print(f"[reminder error: {e}]")
+        await asyncio.sleep(REMIND_CHECK_SEC)
 
 @client.event
 async def on_ready():
+    global reminder_task
     _load_opus()
     print(f"Logged in as {client.user}")
     print("opus loaded:", discord.opus.is_loaded())
+    if reminder_task is None or reminder_task.done():
+        reminder_task = asyncio.create_task(reminder_loop())
 
 
 @client.event
