@@ -1,7 +1,7 @@
 import json
 import os
 
-from datetime import datetime, date
+from datetime import datetime, date, timedelta
 
 from holo.config import data_path
 
@@ -68,3 +68,45 @@ def list_text():
         left = (date.fromisoformat(e["date"]) - today).days
         rows.append(f"[{i}] {e['date']} ({_when(left)}): {e['kind']} : {e['title']}")
     return "\n".join(rows) or "(no upcoming events)" 
+
+# ---------------- REMINDER PROAKTIF ----------------
+REMIND_FILE = data_path("reminders_sent.json")
+REMIND_AT = (3, 1, 0)   # diingetin saat H-3, H-1, dan hari H
+
+
+def _load_sent():
+    if os.path.exists(REMIND_FILE):
+        try:
+            with open(REMIND_FILE, "r", encoding="utf-8") as f:
+                return set(json.load(f))
+        except (json.JSONDecodeError, OSError):
+            return set()
+    return set()
+
+
+def reminders_to_send():
+    """Daftar (sisa_hari, event, key) yang sudah waktunya diingetin dan belum pernah dikirim di tahap itu."""
+    sent = _load_sent()
+    out = []
+    for left, e in upcoming(max(REMIND_AT)):
+        stage = min(t for t in REMIND_AT if t >= left)
+        key = f"{e['date']}|{e['title']}|{stage}"
+        if key not in sent:
+            out.append((left, e, key))
+    return out
+
+
+def mark_reminded(keys):
+    sent = _load_sent() | set(keys)
+    cutoff = (date.today() - timedelta(days=7)).isoformat()
+    sent = {k for k in sent if k.split("|")[0] >= cutoff}   # buang catatan lama
+    with open(REMIND_FILE, "w", encoding="utf-8") as f:
+        json.dump(sorted(sent), f, ensure_ascii=False, indent=2)
+
+
+def reminder_text(items):
+    bits = []
+    for left, e, _ in items:
+        when = "hari ini" if left == 0 else "besok" if left == 1 else f"{left} hari lagi"
+        bits.append(f"{e['title']} ({e['kind']}) {when}")
+    return "Eh, ingat ya: " + "; ".join(bits) + "."
