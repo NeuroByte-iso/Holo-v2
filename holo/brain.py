@@ -5,7 +5,7 @@ import random
 import ollama
 
 from holo import longmem, tools
-from holo.config import data_path
+from holo.config import data_path, env_bool
 from holo.schedule import add_event, mark_done, format_for_prompt, list_text, due_soon
 from datetime import date, datetime
 
@@ -119,6 +119,12 @@ HELP_TEXT = (
 SCHEDULE_HINTS = ("jadwal", "ingetin", "ingatkan", "tambah", "remind", "schedule",
                   "deadline", "ulangan", "ujian", "uts", "uas", "kuis", "quiz",
                   "tugas", "exam", "kumpul")
+SEARCH_ALWAYS = env_bool("SEARCH_ALWAYS", False)   # True = LLM selalu ditanya perlu search atau nggak (+1 panggilan LLM per pesan)
+SEARCH_RE = re.compile(
+    r"\b(cari|cariin|carikan|carian|search|google|googling|browse|lookup|berita|news|latest|terbaru)\b"
+    r"|look up|di internet|di web",
+    re.IGNORECASE,
+)
 
 
 # ---------------- LLM BACKEND ----------------
