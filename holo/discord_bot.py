@@ -173,6 +173,22 @@ async def play_file(vc, path):
         except OSError:
             pass
 
+MIN_CHUNK_CHARS = 25
+
+
+def merge_short(sentences, min_len=MIN_CHUNK_CHARS):
+    out, buf = [], ""
+    for s in sentences:
+        buf = f"{buf} {s}".strip()
+        if len(buf) >= min_len:
+            out.append(buf)
+            buf = ""
+    if buf:
+        if out and len(buf) < 10:
+            out[-1] += " " + buf 
+        else:
+            out.append(buf)
+    return out
 
 async def speak_in_vc(vc, text):
     sentences = [s.strip() for s in SENTENCE_END.split(text) if s.strip()]

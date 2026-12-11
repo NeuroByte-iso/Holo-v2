@@ -47,7 +47,11 @@ VOICEVOX_ON = env_bool("VOICEVOX_ON", False)          #set True di .env kalau VO
 RVC_ON = env_bool("RVC_ON", False)                    #set True di .env kalau RVC jalan
 
 # nada per bahasa: minus = lebih rendah, plus = lebih tinggi (12 = 1 oktaf)
-RVC_TRANSPOSE = {"EN": 3, "ID": 3, "JP": 6}
+RVC_TRANSPOSE = {
+    "EN": env_int("RVC_TRANSPOSE_EN", 3),
+    "ID": env_int("RVC_TRANSPOSE_ID", 3),
+    "JP": env_int("RVC_TRANSPOSE_JP", 6),
+}
 
 ID_WORDS = {"gw", "gue", "lo", "lu", "aku", "kamu", "kau", "yang", "nggak", "ngga", "gak", "ga", "dong", "deh", "sih",
             "apa", "ini", "itu", "dan", "tolong", "bisa", "udah", "belum", "kenapa", "gimana", "banget", "aja", "lagi",
