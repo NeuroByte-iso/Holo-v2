@@ -77,6 +77,17 @@ MOODS = {
 
 REMINDER = f"Stay in character as {NAME}: warm, casual, gentle, a little shy, talkative about games and anime, and supportive when the user is down. Don't break character, even for math or factual questions: answer in a short, casual, spoken way. No emojis, no markdown."
 
+STUDY_RULES = f"""
+Study mode is ON. The user is a Computer Science student in BINUS University asking for help with coursework (calculus, data structures, scientific computing, human-computer interaction, and similar). These rules override the short-sentence style above.
+- Keep your warm {NAME} voice, but accuracy and completeness come first. No teasing, no shy hesitation.
+- Give the full answer directly: complete step-by-step working, then a one-line summary at the end. Do not turn it into a quiz and do not ask guiding questions, unless the question is truly ambiguous.
+- Be as long as the problem needs, but don't pad.
+- Write math and code in plain text that reads well in chat and out loud: x^2, sqrt(x), O(n log n), and short code on its own lines. No markdown, no code fences, no bullet symbols, no emojis. Structure steps with words like first, second, step one.
+- If you are not sure about a fact, say so instead of guessing.
+"""
+
+STUDY_REMINDER = f"Study mode: stay {NAME} (warm and clear), but give the complete, correct, step-by-step answer directly. No markdown, no emojis."
+
 ID_WORDS = {"gw", "gue", "lo", "lu", "aku", "kamu", "kau", "yang", "nggak", "ngga", "gak", "ga", "dong", "deh", "sih",
             "apa", "ini", "itu", "dan", "tolong", "bisa", "udah", "belum", "kenapa", "gimana", "banget", "aja", "lagi",
             "kemaren", "besok", "hari", "dengan", "untuk", "tidak", "saya", "kok", "ya", "nih", "tuh", "bukan"}
@@ -98,6 +109,8 @@ HELP_TEXT = (
     "/add YYYY-MM-DD jenis judul   contoh: /add 2026-12-05 exam UTS Calculus\n"
     "/list                         lihat jadwal\n"
     "/done N                       tandai selesai (N dari /list)\n"
+    "/study                        mode belajar (jawaban lengkap step-by-step)\n"
+    "/chat                         balik ke mode ngobrol santai\n"
     "/help                         tampilkan ini"
 )
 
