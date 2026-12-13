@@ -378,20 +378,20 @@ def handle_command(text):
     try:
         if cmd == "/add" and len(parts) == 4:
             add_event(parts[1], parts[3], parts[2])
-            return f"ditambah: {parts[3]} ({parts[2]}) {parts[1]}"
+            return f"added: {parts[3]} ({parts[2]}) {parts[1]}"
         if cmd == "/list":
             return list_text()
         if cmd == "/done" and len(parts) >= 2:
             mark_done(int(parts[1]))
-            return "ok, ditandai selesai"
+            return "ok, marked as done"
         if cmd == "/study":
             set_mode("study")
-            return "study mode ON. tanya soal kuliah apa aja, nanti aku jawab lengkap."
+            return "study timee. ask me questions, i'll answer it."
         if cmd == "/chat":
             set_mode("chat")
-            return "balik ke mode ngobrol santai."
+            return "chatting timeee."
         if cmd == "/mode":
-            return f"mode sekarang: {get_mode()}"
+            return f"mode: {get_mode()}"
         if cmd == "/docs":
             return tools.list_docs_text()
         if cmd == "/deldoc" and len(parts) >= 2:
@@ -399,7 +399,7 @@ def handle_command(text):
         if cmd == "/help":
             return HELP_TEXT
     except (ValueError, IndexError):
-        return "format salah. ketik /help buat lihat contoh."
+        return "wrong format. type /help to see the command."
     return HELP_TEXT
 
 
