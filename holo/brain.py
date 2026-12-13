@@ -125,7 +125,17 @@ HELP_TEXT = (
     "/chat                         balik ke mode ngobrol santai\n"
     "/docs                         lihat file yang sudah dibaca\n"
     "/deldoc N                     hapus file N dari ingatan\n"
-    "/help                         tampilkan ini"
+    "/mode                         cek mode sekarang\n"
+    "/help                         tampilkan ini\n"
+    "\n"
+    "Di Discord pakai ! (contoh: !study, !help)\n"
+    "\n"
+    "Tools (khusus owner, lewat Discord):\n"
+    "- Foto soal: kirim foto + 'kerjain step by step'\n"
+    "- Link web: tempel link + 'rangkumin ini dong'\n"
+    "- Materi: upload file, tunggu dibaca, baru tanya (cek: !docs)\n"
+    "\n"
+    "/holo pesan:... = chat lewat slash command (perlu User Install)"
 )
 
 SCHEDULE_HINTS = ("jadwal", "ingetin", "ingatkan", "tambah", "remind", "schedule",
