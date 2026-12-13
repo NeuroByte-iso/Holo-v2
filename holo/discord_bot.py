@@ -7,6 +7,7 @@ import time
 import discord
 import numpy as np
 import requests
+from discord import app_commands
 from discord.ext import voice_recv
 from faster_whisper.vad import VadOptions, get_speech_timestamps
 
@@ -52,6 +53,7 @@ HALLUCINATIONS = {"thank you", "thanks for watching", "you", "bye", "ご視聴�
 intents = discord.Intents.default()
 intents.message_content = True
 client = discord.Client(intents=intents)
+tree = app_commands.CommandTree(client)
 speak_lock = asyncio.Lock()
 listener_task = None
 turn_task = None        # giliran yang lagi jalan (STT -> otak -> ngomong)
@@ -445,10 +447,43 @@ async def reminder_loop():
             print(f"[reminder error: {e}]")
         await asyncio.sleep(REMIND_CHECK_SEC)
 
+# Slash command /holo: bisa dipakai di DM walaupun nggak satu server (lewat User Install)
+@tree.command(name="holo", description="Ngobrol sama Holo")
+@app_commands.describe(pesan="Pesan buat Holo")
+@app_commands.allowed_installs(guilds=True, users=True)
+@app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
+async def holo_command(interaction: discord.Interaction, pesan: str):
+    user = interaction.user
+    if user.id not in ALLOWED:
+        await interaction.response.send_message("maaf, kamu belum ada di daftar.", ephemeral=True)
+        return
+
+    # owner di server / DM orang lain: balasan cuma kelihatan sama owner (jadwal dll. privat)
+    private = user.id == OWNER_ID and not interaction.context.dm_channel
+    await interaction.response.defer(thinking=True, ephemeral=private)    # LLM bisa lebih dari 3 detik
+    try:
+        if user.id == OWNER_ID:
+            text = "/" + pesan[1:] if pesan.startswith("!") else pesan
+            reply = await asyncio.to_thread(ask_brain, text)
+        else:
+            reply = await asyncio.to_thread(ask_brain, pesan, str(user.id), user.display_name)
+    except Exception as e:
+        await interaction.followup.send(f"(otaknya lagi nggak nyambung: {e})", ephemeral=private)
+        return
+
+    for part in split_message(reply or "..."):
+        if part.strip():
+            await interaction.followup.send(part, ephemeral=private)
+
+
 @client.event
 async def on_ready():
     global reminder_task
     _load_opus()
+    try:
+        await tree.sync()
+    except Exception as e:
+        print(f"[slash sync error: {e}]")
     print(f"Logged in as {client.user}")
     print("opus loaded:", discord.opus.is_loaded())
     if reminder_task is None or reminder_task.done():
