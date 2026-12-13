@@ -554,7 +554,7 @@ async def on_message(message):
 
     try:
         async with message.channel.typing():
-            reply = await asyncio.to_thread(ask_brain, text)
+            reply = await asyncio.to_thread(ask_brain, text, images=images)
     except Exception as e:
         await message.channel.send(f"(otaknya lagi nggak nyambung: {e})")
         return
