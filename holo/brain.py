@@ -485,6 +485,16 @@ def extract_search_query(text):
     return None
 
 
+# ---------------- GOOGLE DOCS ----------------
+# halaman /edit butuh browser beneran, jadi diubah ke link export teks polos
+# (dokumennya tetap harus di-share "Anyone with the link")
+GDOC_RE = re.compile(r"https://docs\.google\.com/document/d/([\w-]{20,})[^\s<>]*")
+
+
+def fix_gdoc_links(text):
+    return GDOC_RE.sub(r"https://docs.google.com/document/d/\1/export?format=txt", text)
+
+
 # ---------------- OTAK ----------------
 def generate_reply(user_text, on_piece=None, speak_out=False, user_id=OWNER_KEY, user_name="", images=None):
     if speak_out:
@@ -495,7 +505,7 @@ def generate_reply(user_text, on_piece=None, speak_out=False, user_id=OWNER_KEY,
     extra = ""
     if user_id == OWNER_KEY:                      # tools cuma buat owner
         query = extract_search_query(user_text) if looks_like_search(user_text) else None
-        extra = tools.gather_context(user_text, images, mem, search_query=query)
+        extra = tools.gather_context(fix_gdoc_links(user_text), images, mem, search_query=query)
 
     mem["messages"].append({"role": "user", "content": user_text})
 
