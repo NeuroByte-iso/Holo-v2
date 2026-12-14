@@ -135,7 +135,12 @@ HELP_TEXT = (
     "- Link web: tempel link + 'rangkumin ini dong'\n"
     "- Materi: upload file, tunggu dibaca, baru tanya (cek: !docs)\n"
     "\n"
-    "/holo pesan:... = chat lewat slash command (perlu User Install)"
+    "/holo pesan:... = chat lewat slash command (perlu User Install)\n"
+    "\n"
+    "Timer & alarm (Discord):\n"
+    "- !timer 25 menit belajar  /  !alarm jam 07.00\n"
+    "- atau ngomong: 'ingetin gw 10 menit lagi'\n"
+    "- !timers lihat, !cancel N batal"
 )
 
 SCHEDULE_HINTS = ("jadwal", "ingetin", "ingatkan", "tambah", "remind", "schedule",
@@ -378,20 +383,20 @@ def handle_command(text):
     try:
         if cmd == "/add" and len(parts) == 4:
             add_event(parts[1], parts[3], parts[2])
-            return f"added: {parts[3]} ({parts[2]}) {parts[1]}"
+            return f"ditambah: {parts[3]} ({parts[2]}) {parts[1]}"
         if cmd == "/list":
             return list_text()
         if cmd == "/done" and len(parts) >= 2:
             mark_done(int(parts[1]))
-            return "ok, marked as done"
+            return "ok, ditandai selesai"
         if cmd == "/study":
             set_mode("study")
-            return "study timee. ask me questions, i'll answer it."
+            return "study mode ON. tanya soal kuliah apa aja, nanti aku jawab lengkap."
         if cmd == "/chat":
             set_mode("chat")
-            return "chatting timeee."
+            return "balik ke mode ngobrol santai."
         if cmd == "/mode":
-            return f"mode: {get_mode()}"
+            return f"mode sekarang: {get_mode()}"
         if cmd == "/docs":
             return tools.list_docs_text()
         if cmd == "/deldoc" and len(parts) >= 2:
@@ -399,7 +404,7 @@ def handle_command(text):
         if cmd == "/help":
             return HELP_TEXT
     except (ValueError, IndexError):
-        return "wrong format. type /help to see the command."
+        return "format salah. ketik /help buat lihat contoh."
     return HELP_TEXT
 
 
