@@ -86,6 +86,17 @@ def chat_stream(body: ChatIn):
     return StreamingResponse(gen(), media_type="text/plain; charset=utf-8")
 
 
+@app.post("/idle")
+def idle():
+    """Holo ngomong duluan. Kalau lagi sibuk jawab, lewati aja."""
+    if not turn_lock.acquire(blocking=False):
+        return {"reply": ""}
+    try:
+        return {"reply": brain.generate_idle()}
+    finally:
+        turn_lock.release()
+
+
 @app.post("/ingest")
 def ingest(body: IngestIn):
     """Baca file yang sudah disimpan di data/uploads. Nggak pegang turn_lock biar chat tetap jalan."""

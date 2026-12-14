@@ -26,6 +26,8 @@ SENTENCE_END = re.compile(r"(?<=[.!?。！？])\s*")
 
 INGEST_URL = BRAIN_URL.removesuffix("/chat") + "/ingest"
 IMAGE_EXT = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
+IDLE_URL = BRAIN_URL.removesuffix("/chat") + "/idle"
+IDLE_MINUTES = env_int("IDLE_MINUTES", 15)      # 0 = matiin idle chatter
 DEFAULT_IMAGE_TEXT = "Tolong lihat gambar ini dan jelasin."
 MAX_UPLOAD = 20 * 1024 * 1024
 
@@ -61,6 +63,15 @@ turn_task = None        # giliran yang lagi jalan (STT -> otak -> ngomong)
 REMIND_CHECK_SEC = env_int("REMIND_CHECK_SEC", 1800)   # cek jadwal tiap 30 menit
 reminder_task = None
 timer_task = None
+idle_task = None
+last_activity = 0.0      # kapan owner terakhir ngomong / ngetik
+idle_done = True         # True = jangan ngomong duluan sampai owner aktif lagi
+
+
+def touch():
+    global last_activity, idle_done
+    last_activity = time.monotonic()
+    idle_done = False
 
 
 # ---------------- STATE MIC ----------------
@@ -306,6 +317,7 @@ async def handle_utterance(vc, text_channel, audio):
         if len(text) < 2 or text.strip(".,!? ").lower() in HALLUCINATIONS:
             return
         print(f"[STT] {text}")
+        touch()
         await text_channel.send(f"you said: {text}")
 
         reply = timer.handle(text) or await asyncio.to_thread(ask_brain, text)
@@ -498,9 +510,41 @@ async def timer_loop():
             print(f"[timer error: {e}]")
 
 
+def ask_idle():
+    r = requests.post(IDLE_URL, timeout=600)
+    r.raise_for_status()
+    return r.json()["reply"]
+
+
+async def idle_loop():
+    """Ngomong duluan SEKALI kalau owner lama diem, baru boleh lagi setelah owner aktif."""
+    global turn_task, idle_done
+    await client.wait_until_ready()
+    while not client.is_closed():
+        await asyncio.sleep(10)
+        if idle_done or time.monotonic() - last_activity < IDLE_MINUTES * 60:
+            continue
+        if turn_task and not turn_task.done():
+            continue
+        idle_done = True
+        started = last_activity
+        try:
+            reply = await asyncio.to_thread(ask_idle)
+            if not reply or last_activity != started:       # owner keburu ngomong: batal
+                continue
+            user = client.get_user(OWNER_ID) or await client.fetch_user(OWNER_ID)
+            await user.send(reply)
+            vc = next((g.voice_client for g in client.guilds
+                       if g.voice_client and g.voice_client.is_connected()), None)
+            if vc and not (turn_task and not turn_task.done()):
+                turn_task = asyncio.create_task(speak_only(vc, reply))
+        except Exception as e:
+            print(f"[idle error: {e}]")
+
+
 @client.event
 async def on_ready():
-    global reminder_task, timer_task
+    global reminder_task, timer_task, idle_task
     _load_opus()
     try:
         await tree.sync()
@@ -512,6 +556,8 @@ async def on_ready():
         reminder_task = asyncio.create_task(reminder_loop())
     if timer_task is None or timer_task.done():
         timer_task = asyncio.create_task(timer_loop())
+    if IDLE_MINUTES > 0 and (idle_task is None or idle_task.done()):
+        idle_task = asyncio.create_task(idle_loop())
 
 
 @client.event
@@ -558,6 +604,7 @@ async def on_message(message):
         text = DEFAULT_IMAGE_TEXT
 
     # ---- owner: sama kayak sebelumnya ----
+    touch()
     low = text.lower()
     if low == "!join":
         await join_voice(message)
