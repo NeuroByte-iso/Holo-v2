@@ -11,6 +11,7 @@ from discord import app_commands
 from discord.ext import voice_recv
 from faster_whisper.vad import VadOptions, get_speech_timestamps
 
+from holo import timer
 from holo.config import env_int, env_int_set
 from holo.ears import _transcribe
 from holo.voice import synth_file
@@ -59,6 +60,7 @@ listener_task = None
 turn_task = None        # giliran yang lagi jalan (STT -> otak -> ngomong)
 REMIND_CHECK_SEC = env_int("REMIND_CHECK_SEC", 1800)   # cek jadwal tiap 30 menit
 reminder_task = None
+timer_task = None
 
 
 # ---------------- STATE MIC ----------------
@@ -306,7 +308,7 @@ async def handle_utterance(vc, text_channel, audio):
         print(f"[STT] {text}")
         await text_channel.send(f"you said: {text}")
 
-        reply = await asyncio.to_thread(ask_brain, text)
+        reply = timer.handle(text) or await asyncio.to_thread(ask_brain, text)
         for part in split_message(reply):
             if part.strip():
                 await text_channel.send(part)
@@ -476,9 +478,29 @@ async def holo_command(interaction: discord.Interaction, pesan: str):
             await interaction.followup.send(part, ephemeral=private)
 
 
+async def timer_loop():
+    global turn_task
+    await client.wait_until_ready()
+    while not client.is_closed():
+        await asyncio.sleep(1)
+        try:
+            for item in timer.pop_due():
+                text = f"Waktunya! {item['label']}"
+                user = client.get_user(OWNER_ID) or await client.fetch_user(OWNER_ID)
+                await user.send(f"<@{OWNER_ID}> {text}")
+                vc = next((g.voice_client for g in client.guilds
+                           if g.voice_client and g.voice_client.is_connected()), None)
+                if vc:
+                    if turn_task and not turn_task.done():
+                        await asyncio.wait([turn_task])      # tunggu Holo selesai ngomong
+                    turn_task = asyncio.create_task(speak_only(vc, text))
+        except Exception as e:
+            print(f"[timer error: {e}]")
+
+
 @client.event
 async def on_ready():
-    global reminder_task
+    global reminder_task, timer_task
     _load_opus()
     try:
         await tree.sync()
@@ -488,6 +510,8 @@ async def on_ready():
     print("opus loaded:", discord.opus.is_loaded())
     if reminder_task is None or reminder_task.done():
         reminder_task = asyncio.create_task(reminder_loop())
+    if timer_task is None or timer_task.done():
+        timer_task = asyncio.create_task(timer_loop())
 
 
 @client.event
@@ -547,6 +571,11 @@ async def on_message(message):
             if vc.is_playing():
                 vc.stop()
             vc.play(discord.FFmpegPCMAudio("sine=frequency=440:duration=3", before_options="-f lavfi"))
+        return
+
+    timer_reply = timer.handle(text) if not images else None
+    if timer_reply:
+        await message.channel.send(timer_reply)
         return
 
     if text.startswith("!"):
