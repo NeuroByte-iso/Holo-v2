@@ -46,6 +46,7 @@ class ChatIn(BaseModel):
 class IdleIn(BaseModel):
     kind: str = "idle"
     images: list[str] = []
+    text: str = ""              # dipakai kind="osu": deskripsi event dari game
 
 
 class StateIn(BaseModel):
@@ -254,16 +255,19 @@ def chat_stream(body: ChatIn):
 
 @app.post("/idle")
 def idle(body: IdleIn = Body(default_factory=IdleIn)):
-    """Holo ngomong duluan ('idle' atau 'watch'). Kalau lagi sibuk jawab, lewati aja."""
+    """Holo ngomong duluan ('idle', 'watch', atau 'osu'). Kalau lagi sibuk jawab, lewati aja."""
+    kind = body.kind if body.kind in ("idle", "watch", "osu") else "idle"
+    event_text = body.text.strip()[:500]
+    if kind == "osu" and not event_text:
+        return {"reply": ""}
     if not turn_lock.acquire(blocking=False):
         return {"reply": ""}
     try:
-        kind = body.kind if body.kind in ("idle", "watch") else "idle"
         images = body.images
         if kind == "watch" and not images:
             images = [tools.grab_screen()]
         _set_state(status="thinking", speaker="owner")
-        reply = brain.generate_idle(kind=kind, images=images)
+        reply = brain.generate_idle(kind=kind, images=images, text=event_text)
         if reply:
             _set_state(text=reply)
         return {"reply": reply}
