@@ -1,15 +1,37 @@
 import os
 import queue
 import threading
+import time
 
-from fastapi import FastAPI
-from fastapi.responses import StreamingResponse
+from fastapi import Body, FastAPI, HTTPException
+from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
 from pydantic import BaseModel
 
 from holo import brain, tools
+from holo.config import data_path
 
 app = FastAPI()
 turn_lock = threading.Lock()
+
+AVATAR_DIR = data_path("avatar")
+_state_lock = threading.Lock()
+_live_state = {
+    "status": "idle",       # idle | thinking | speaking
+    "text": "",
+    "speaker": "",
+    "updated": time.time(),
+}
+
+
+def _set_state(status=None, text=None, speaker=None):
+    with _state_lock:
+        if status is not None:
+            _live_state["status"] = status
+        if text is not None:
+            _live_state["text"] = text
+        if speaker is not None:
+            _live_state["speaker"] = speaker
+        _live_state["updated"] = time.time()
 
 
 class ChatIn(BaseModel):
@@ -21,15 +43,153 @@ class ChatIn(BaseModel):
     images: list[str] = []      # base64; cuma dipakai kalau user_id == "owner"
 
 
+class IdleIn(BaseModel):
+    kind: str = "idle"
+    images: list[str] = []
+
+
+class StateIn(BaseModel):
+    status: str | None = None
+    text: str | None = None
+    speaker: str | None = None
+
+
 class IngestIn(BaseModel):
     path: str
     name: str = ""
 
 
-def run_turn(text, speak, on_piece=None, user_id="owner", user_name="", images=None):
+def run_turn(text, speak, on_piece=None, user_id="owner", user_name="", images=None, cancel_event=None):
     with turn_lock:
-        return brain.generate_reply(text, on_piece=on_piece, speak_out=speak,
-                                    user_id=user_id, user_name=user_name, images=images)
+        _set_state(status="thinking", speaker=user_name or user_id)
+        try:
+            reply = brain.generate_reply(
+                text, on_piece=on_piece, speak_out=speak,
+                user_id=user_id, user_name=user_name, images=images,
+                cancel_event=cancel_event,
+            )
+            if reply:
+                _set_state(text=reply)
+            return reply
+        finally:
+            if not speak:
+                _set_state(status="idle")
+
+
+@app.get("/health")
+def health():
+    with _state_lock:
+        st = _live_state["status"]
+    return {"ok": True, "provider": brain.PROVIDER, "status": st}
+
+
+@app.get("/state")
+def get_state():
+    with _state_lock:
+        return dict(_live_state)
+
+
+@app.post("/state")
+def update_state(body: StateIn):
+    _set_state(status=body.status, text=body.text, speaker=body.speaker)
+    with _state_lock:
+        return dict(_live_state)
+
+
+@app.get("/avatar/{name}.png")
+def get_avatar(name: str):
+    if name not in ("idle", "thinking", "speaking"):
+        raise HTTPException(status_code=404, detail="avatar state not found")
+    path = os.path.join(AVATAR_DIR, f"{name}.png")
+    if not os.path.exists(path):
+        raise HTTPException(status_code=404, detail="avatar image not found")
+    return FileResponse(path, media_type="image/png")
+
+
+_OVERLAY_HTML = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Holo Overlay</title>
+<style>
+  html, body { margin: 0; padding: 0; background: transparent; font-family: "Segoe UI", sans-serif; color: #fff; }
+  .wrap { position: fixed; bottom: 24px; left: 24px; right: 24px; display: flex; align-items: flex-end; gap: 16px; }
+  .avatar { width: 140px; height: 140px; border-radius: 20px; background: rgba(20, 22, 32, 0.78);
+            border: 2px solid rgba(255,255,255,0.18); display: flex; align-items: center; justify-content: center;
+            overflow: hidden; flex-shrink: 0; transition: transform .15s ease, border-color .2s ease; }
+  .avatar.speaking { transform: translateY(-6px) scale(1.03); border-color: #7ee787; }
+  .avatar.thinking { border-color: #f2cc60; }
+  .avatar img { width: 100%; height: 100%; object-fit: cover; display: none; }
+  .badge { font-size: 13px; letter-spacing: .08em; text-transform: uppercase; opacity: .85; padding: 8px 12px; }
+  .box { background: rgba(15, 17, 26, 0.82); border: 1px solid rgba(255,255,255,0.15); border-radius: 16px;
+         padding: 14px 18px; max-width: 780px; box-shadow: 0 8px 28px rgba(0,0,0,.35); }
+  .name { font-size: 13px; font-weight: 700; color: #a5d6ff; margin-bottom: 4px; }
+  .text { font-size: 20px; line-height: 1.4; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div id="avatar" class="avatar idle">
+    <img id="img-idle" src="/avatar/idle.png" alt="idle">
+    <img id="img-thinking" src="/avatar/thinking.png" alt="thinking">
+    <img id="img-speaking" src="/avatar/speaking.png" alt="speaking">
+    <div id="fallback" class="badge">HOLO: IDLE</div>
+  </div>
+  <div id="box" class="box" style="display:none;">
+    <div class="name">Holo</div>
+    <div id="text" class="text"></div>
+  </div>
+</div>
+<script>
+const imgs = {
+  idle: document.getElementById("img-idle"),
+  thinking: document.getElementById("img-thinking"),
+  speaking: document.getElementById("img-speaking"),
+};
+const loaded = {};
+for (const [k, el] of Object.entries(imgs)) {
+  el.onload = () => { loaded[k] = true; };
+  el.onerror = () => { loaded[k] = false; };
+}
+async function poll() {
+  try {
+    const r = await fetch("/state");
+    const s = await r.json();
+    const st = ["idle", "thinking", "speaking"].includes(s.status) ? s.status : "idle";
+    const av = document.getElementById("avatar");
+    av.className = "avatar " + st;
+    const fb = document.getElementById("fallback");
+    let shown = false;
+    for (const [k, el] of Object.entries(imgs)) {
+      const ok = k === st && loaded[k];
+      el.style.display = ok ? "block" : "none";
+      if (ok) shown = true;
+    }
+    if (!shown && loaded.idle) {
+      imgs.idle.style.display = "block";
+      shown = true;
+    }
+    fb.style.display = shown ? "none" : "block";
+    fb.textContent = "HOLO: " + st.toUpperCase();
+    const box = document.getElementById("box");
+    const txt = document.getElementById("text");
+    if (s.text) {
+      box.style.display = "block";
+      txt.textContent = s.text;
+    }
+  } catch (e) {}
+}
+setInterval(poll, 350);
+poll();
+</script>
+</body>
+</html>"""
+
+
+@app.get("/overlay")
+def overlay():
+    """OBS Browser Source overlay (transparan, opsional PNGTuber di data/avatar/{idle,thinking,speaking}.png)."""
+    return HTMLResponse(_OVERLAY_HTML)
 
 
 @app.post("/chat")
@@ -64,36 +224,51 @@ def chat_stream(body: ChatIn):
     images = body.images if body.user_id == "owner" else None
     q = queue.Queue()
     DONE = object()
+    cancel_event = threading.Event()
 
     def worker():
         try:
             run_turn(text, body.speak, on_piece=q.put,
-                     user_id=body.user_id, user_name=body.user_name, images=images)
+                     user_id=body.user_id, user_name=body.user_name, images=images,
+                     cancel_event=cancel_event)
         except Exception as e:
-            q.put(f"\n[error: {e}]")
+            if not cancel_event.is_set():
+                q.put(f"\n[error: {e}]")
         finally:
             q.put(DONE)
 
     threading.Thread(target=worker, daemon=True).start()
 
     def gen():
-        while True:
-            item = q.get()
-            if item is DONE:
-                break
-            yield item
+        try:
+            while True:
+                item = q.get()
+                if item is DONE:
+                    break
+                yield item
+        finally:
+            cancel_event.set()
 
     return StreamingResponse(gen(), media_type="text/plain; charset=utf-8")
 
 
 @app.post("/idle")
-def idle():
-    """Holo ngomong duluan. Kalau lagi sibuk jawab, lewati aja."""
+def idle(body: IdleIn = Body(default_factory=IdleIn)):
+    """Holo ngomong duluan ('idle' atau 'watch'). Kalau lagi sibuk jawab, lewati aja."""
     if not turn_lock.acquire(blocking=False):
         return {"reply": ""}
     try:
-        return {"reply": brain.generate_idle()}
+        kind = body.kind if body.kind in ("idle", "watch") else "idle"
+        images = body.images
+        if kind == "watch" and not images:
+            images = [tools.grab_screen()]
+        _set_state(status="thinking", speaker="owner")
+        reply = brain.generate_idle(kind=kind, images=images)
+        if reply:
+            _set_state(text=reply)
+        return {"reply": reply}
     finally:
+        _set_state(status="idle")
         turn_lock.release()
 
 

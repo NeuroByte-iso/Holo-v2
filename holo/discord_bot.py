@@ -12,22 +12,29 @@ from discord.ext import voice_recv
 from faster_whisper.vad import VadOptions, get_speech_timestamps
 
 from holo import timer
-from holo.config import env_int, env_int_set
-from holo.ears import _transcribe
+from holo.config import env_bool, env_int, env_int_set
+from holo.live_chat import TwitchChatReader
 from holo.voice import synth_file
 from holo.schedule import reminders_to_send, mark_reminded, reminder_text
-from holo.tools import prep_image, SUPPORTED_DOCS, UPLOAD_DIR
+from holo.tools import grab_screen, prep_image, SUPPORTED_DOCS, UPLOAD_DIR
 
 
 TOKEN = os.environ.get("DISCORD_TOKEN", "").strip()
 OWNER_ID = env_int("DISCORD_OWNER_ID", 0)
+BOT_NAME = os.environ.get("BOT_NAME", "Holo")
 BRAIN_URL = os.environ.get("BRAIN_URL", "http://127.0.0.1:8000/chat")
+BASE_URL = BRAIN_URL.removesuffix("/chat")
+STREAM_URL = BASE_URL + "/chat_stream"
+INGEST_URL = BASE_URL + "/ingest"
+IDLE_URL = BASE_URL + "/idle"
+STATE_URL = BASE_URL + "/state"
 SENTENCE_END = re.compile(r"(?<=[.!?。！？])\s*")
 
-INGEST_URL = BRAIN_URL.removesuffix("/chat") + "/ingest"
 IMAGE_EXT = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
-IDLE_URL = BRAIN_URL.removesuffix("/chat") + "/idle"
 IDLE_MINUTES = env_int("IDLE_MINUTES", 15)      # 0 = matiin idle chatter
+WATCH_MINUTES = env_int("WATCH_MINUTES", 2)     # jeda default !watch on
+TWITCH_CHANNEL = os.environ.get("TWITCH_CHANNEL", "").strip()
+TWITCH_POLL_SEC = env_int("TWITCH_POLL_SEC", 12)
 DEFAULT_IMAGE_TEXT = "Tolong lihat gambar ini dan jelasin."
 MAX_UPLOAD = 20 * 1024 * 1024
 
@@ -39,7 +46,7 @@ ALLOWED = ({OWNER_ID} if OWNER_ID else set()) | FRIEND_IDS
 NAME_RE = re.compile(r"\bholo+\b", re.IGNORECASE)
 
 # ---------------- HEARING ----------------
-SILENCE_SEC = 0.9      # diem segini lama = lo dianggap selesai ngomong
+SILENCE_SEC = 0.9      # diem segini lama = selesai ngomong
 MAX_SEC = 30           # batas durasi satu ucapan
 VAD = VadOptions(
     threshold=0.5,                 # naikin (0.6-0.7) kalau noise masih kebaca, turunin kalau suara pelan kelewat
@@ -48,8 +55,9 @@ VAD = VadOptions(
     speech_pad_ms=0,
 )
 MUTE_TAIL = 0.6        # tetap bisu sebentar setelah bot selesai ngomong
-BARGE_IN = True        # True = lo bisa motong omongan bot. Matiin kalau pakai speaker (suara bot bisa kedengeran mic)
-BARGE_SEC = 0.4        # lo harus ngomong segini lama dulu baru bot berhenti (biar batuk/klik nggak ngeganggu) kalo error, ganti ke 0.6
+BARGE_IN = True        # True = bisa motong omongan bot. Matiin kalau pakai speaker (suara bot bisa kedengeran mic)
+BARGE_OWNER_ONLY = env_bool("BARGE_OWNER_ONLY", False)
+BARGE_SEC = 0.4        # harus ngomong segini lama dulu baru bot berhenti (biar batuk/klik nggak ngeganggu)
 HALLUCINATIONS = {"thank you", "thanks for watching", "you", "bye", "ご視聴ありがとうございました",
                   "terima kasih", "terima kasih telah menonton"}
 
@@ -64,6 +72,13 @@ REMIND_CHECK_SEC = env_int("REMIND_CHECK_SEC", 1800)   # cek jadwal tiap 30 meni
 reminder_task = None
 timer_task = None
 idle_task = None
+watch_task = None
+twitch_task = None
+twitch_reader = None
+active_channel = None
+watch_enabled = False
+watch_interval_sec = max(1, WATCH_MINUTES) * 60
+last_watch = 0.0
 last_activity = 0.0      # kapan owner terakhir ngomong / ngetik
 idle_done = True         # True = jangan ngomong duluan sampai owner aktif lagi
 
@@ -74,6 +89,23 @@ def touch():
     idle_done = False
 
 
+def _push_state_sync(status=None, text=None):
+    try:
+        payload = {}
+        if status is not None:
+            payload["status"] = status
+        if text is not None:
+            payload["text"] = text
+        if payload:
+            requests.post(STATE_URL, json=payload, timeout=2)
+    except Exception:
+        pass
+
+
+async def push_state(status=None, text=None):
+    await asyncio.to_thread(_push_state_sync, status, text)
+
+
 # ---------------- STATE MIC ----------------
 class Mic:
     def __init__(self):
@@ -81,17 +113,18 @@ class Mic:
         self.state = "idle"        # idle | thinking (audio dibuang) | speaking (audio dipantau buat interrupt)
         self.interrupted = False
         self.mute_until = 0.0
-        self.reset()
+        self.buffers = {}          # user_id -> {"chunks": [], "last_packet": 0.0, "name": str}
 
     def reset(self):
         with self.lock:
-            self.chunks = []
-            self.last_packet = 0.0
+            self.buffers.clear()
+
 
 mic = Mic()
 
+
 def finish_turn():
-    """Dipanggil tiap giliran selesai. Kalau diinterupsi, audio lo dibiarkan biar jadi giliran berikutnya."""
+    """Dipanggil tiap giliran selesai. Kalau diinterupsi, audio dibiarkan biar jadi giliran berikutnya."""
     mic.state = "idle"
     if mic.interrupted:
         mic.interrupted = False
@@ -110,65 +143,93 @@ def pcm_to_16k(pcm):
 
 def on_audio(user, data):
     """Dipanggil dari thread lain tiap ada paket 20ms. Jangan kerjain yang berat di sini."""
-    if not user or user.id != OWNER_ID:
+    if not user or user.id not in ALLOWED:
         return
     if mic.state == "thinking" or time.monotonic() < mic.mute_until:
         return
 
     chunk = pcm_to_16k(data.pcm)
+    now = time.monotonic()
     with mic.lock:
-        mic.chunks.append(chunk)
-        mic.last_packet = time.monotonic()
+        buf = mic.buffers.get(user.id)
+        if buf is None:
+            buf = {"chunks": [], "last_packet": now, "name": user.display_name}
+            mic.buffers[user.id] = buf
+        buf["chunks"].append(chunk)
+        buf["last_packet"] = now
+        buf["name"] = user.display_name
 
 
 def take_utterance():
-    """Kalau lo udah selesai ngomong, kembalikan audionya (numpy 16k mono), kalau belum None."""
+    """Kalau ada speaker yang udah selesai ngomong, kembalikan (uid, display_name, audio), kalau belum None."""
     with mic.lock:
-        chunks = list(mic.chunks)
-        last_packet = mic.last_packet
-    if not chunks:
+        snapshot = [
+            (uid, buf["name"], list(buf["chunks"]), buf["last_packet"])
+            for uid, buf in mic.buffers.items()
+            if buf["chunks"]
+        ]
+    if not snapshot:
         return None
 
-    audio = np.concatenate(chunks)
-    speech = get_speech_timestamps(audio, VAD)
+    now = time.monotonic()
+    for uid, name, chunks, last_packet in snapshot:
+        audio = np.concatenate(chunks)
+        speech = get_speech_timestamps(audio, VAD)
 
-    if not speech:
+        if not speech:
+            with mic.lock:
+                buf = mic.buffers.get(uid)
+                if buf:
+                    if now - last_packet > 5.0:
+                        mic.buffers.pop(uid, None)
+                    else:
+                        del buf["chunks"][:-50]   # cuma noise: sisain ~1 detik terakhir biar awal kata nggak kepotong
+            continue
+
+        # diem = ekor audio tanpa suara + waktu sejak paket terakhir (Discord berhenti kirim kalau hening)
+        silence = (len(audio) - speech[-1]["end"]) / 16000 + (now - last_packet)
+        if silence < SILENCE_SEC and len(audio) / 16000 < MAX_SEC:
+            continue
+
         with mic.lock:
-            del mic.chunks[:-50]   # cuma noise: sisain ~1 detik terakhir biar awal kata nggak kepotong
-        return None
+            mic.buffers.pop(uid, None)
+        return uid, name, audio
 
-    # diem = ekor audio tanpa suara + waktu sejak paket terakhir (Discord berhenti kirim kalau hening)
-    silence = (len(audio) - speech[-1]["end"]) / 16000 + (time.monotonic() - last_packet)
-    if silence < SILENCE_SEC and len(audio) / 16000 < MAX_SEC:
-        return None
-    mic.reset()
-    return audio
+    return None
 
 
 def barge_in_detected():
-    """True kalau lo udah ngomong >= BARGE_SEC selagi bot ngomong."""
+    """True kalau ada speaker yang udah ngomong >= BARGE_SEC selagi bot ngomong."""
     with mic.lock:
-        chunks = list(mic.chunks)
-    if not chunks:
+        snapshot = [
+            (uid, list(buf["chunks"]))
+            for uid, buf in mic.buffers.items()
+            if buf["chunks"] and (not BARGE_OWNER_ONLY or uid == OWNER_ID)
+        ]
+    if not snapshot:
         return False
-    audio = np.concatenate(chunks)
-    speech = get_speech_timestamps(audio, VAD)
-    voiced = sum(t["end"] - t["start"] for t in speech) / 16000
-    if voiced >= BARGE_SEC:
-        return True
-    with mic.lock:
-        if len(mic.chunks) > 250:      # ~5 detik tanpa ngomong beneran: buang yang lama
-            del mic.chunks[:-100]
+
+    for uid, chunks in snapshot:
+        audio = np.concatenate(chunks)
+        speech = get_speech_timestamps(audio, VAD)
+        voiced = sum(t["end"] - t["start"] for t in speech) / 16000
+        if voiced >= BARGE_SEC:
+            return True
+        with mic.lock:
+            buf = mic.buffers.get(uid)
+            if buf and len(buf["chunks"]) > 250:      # ~5 detik tanpa ngomong beneran: buang yang lama
+                del buf["chunks"][:-100]
     return False
 
 
 # ---------------- BRAIN ----------------
 def ask_brain(text, user_id="owner", user_name="", images=None):
-     r = requests.post(BRAIN_URL, json={"text": text, "source": "discord", "speak": False,
+    r = requests.post(BRAIN_URL, json={"text": text, "source": "discord", "speak": False,
                                        "user_id": user_id, "user_name": user_name,
                                        "images": images or []}, timeout=600)
-     r.raise_for_status()
-     return r.json()["reply"]
+    r.raise_for_status()
+    return r.json()["reply"]
+
 
 def ingest_via_brain(path, name):
     r = requests.post(INGEST_URL, json={"path": path, "name": name}, timeout=600)
@@ -202,6 +263,7 @@ async def handle_attachments(message):
             await message.channel.send(f"gagal proses {att.filename}: {e}")
     return images
 
+
 def split_message(text, limit=1900):
     return [text[i:i + limit] for i in range(0, len(text), limit)]
 
@@ -226,8 +288,10 @@ async def play_file(vc, path):
         except OSError:
             pass
 
+
 # kalo ganggu, ganti si MIN_CHUNK_CHARS ke 15-20
 MIN_CHUNK_CHARS = 25
+
 
 def merge_short(sentences, min_len=MIN_CHUNK_CHARS):
     out, buf = [], ""
@@ -238,10 +302,11 @@ def merge_short(sentences, min_len=MIN_CHUNK_CHARS):
             buf = ""
     if buf:
         if out and len(buf) < 10:
-            out[-1] += " " + buf 
+            out[-1] += " " + buf
         else:
             out.append(buf)
     return out
+
 
 async def speak_in_vc(vc, text):
     sentences = merge_short([s.strip() for s in SENTENCE_END.split(text) if s.strip()])
@@ -297,8 +362,12 @@ async def speak_in_vc(vc, text):
 
 async def speak_reply(vc, text):
     mic.state = "speaking"
+    await push_state(status="speaking", text=text)
     async with speak_lock:
-        await speak_in_vc(vc, text)
+        try:
+            await speak_in_vc(vc, text)
+        finally:
+            await push_state(status="idle")
 
 
 async def speak_only(vc, text):
@@ -309,24 +378,159 @@ async def speak_only(vc, text):
         finish_turn()
 
 
+async def stream_and_speak(vc, text_channel, text, user_id="owner", user_name="", images=None, prefix=""):
+    """Streaming dari /chat_stream: langsung sintesis & putar kalimat pertama sambil LLM masih ngetik."""
+    loop = asyncio.get_running_loop()
+    sentence_q = asyncio.Queue()
+    audio_q = asyncio.Queue()
+    cancel_event = threading.Event()
+    reply_box = {"text": "", "error": None}
+    stream_done = asyncio.Event()
+
+    def reader_worker():
+        buf = ""
+        pending = ""
+        full = ""
+        try:
+            with requests.post(
+                STREAM_URL,
+                json={"text": text, "source": "discord", "speak": False,
+                      "user_id": user_id, "user_name": user_name, "images": images or []},
+                stream=True,
+                timeout=600,
+            ) as r:
+                r.raise_for_status()
+                r.encoding = "utf-8"
+                for piece in r.iter_content(chunk_size=None, decode_unicode=True):
+                    if cancel_event.is_set():
+                        break
+                    if not piece:
+                        continue
+                    full += piece
+                    buf += piece
+                    parts = SENTENCE_END.split(buf)
+                    for sent in parts[:-1]:
+                        s = sent.strip()
+                        if not s:
+                            continue
+                        pending = f"{pending} {s}".strip()
+                        if len(pending) >= MIN_CHUNK_CHARS:
+                            loop.call_soon_threadsafe(sentence_q.put_nowait, pending)
+                            pending = ""
+                    buf = parts[-1]
+            if not cancel_event.is_set():
+                tail = f"{pending} {buf}".strip()
+                if tail:
+                    loop.call_soon_threadsafe(sentence_q.put_nowait, tail)
+            reply_box["text"] = full.strip()
+        except Exception as e:
+            reply_box["error"] = e
+        finally:
+            loop.call_soon_threadsafe(sentence_q.put_nowait, "DONE")
+            loop.call_soon_threadsafe(stream_done.set)
+
+    async def tts_producer():
+        while True:
+            chunk = await sentence_q.get()
+            if chunk == "DONE":
+                await audio_q.put("DONE")
+                break
+            path = None
+            try:
+                path = await asyncio.to_thread(synth_file, chunk)
+            except asyncio.CancelledError:
+                if path:
+                    try:
+                        os.remove(path)
+                    except OSError:
+                        pass
+                raise
+            except Exception as e:
+                print(f"[TTS error: {e}]")
+                path = None
+            await audio_q.put(path)
+
+    async def text_sender():
+        await stream_done.wait()
+        if cancel_event.is_set():
+            return
+        if reply_box["error"] is not None:
+            raise reply_box["error"]
+        reply = reply_box["text"]
+        if not reply:
+            return
+        await push_state(text=reply)
+        msg = f"{prefix}{reply}" if prefix else reply
+        if text_channel is not None:
+            for part in split_message(msg):
+                if part.strip():
+                    await text_channel.send(part)
+
+    reader_task = asyncio.create_task(asyncio.to_thread(reader_worker))
+    prod_task = None
+    sender_task = asyncio.create_task(text_sender())
+    try:
+        async with speak_lock:
+            prod_task = asyncio.create_task(tts_producer())
+            mic.state = "speaking"
+            await push_state(status="speaking")
+            while True:
+                path = await audio_q.get()
+                if path == "DONE":
+                    break
+                if path and vc.is_connected():
+                    await play_file(vc, path)
+                elif path:
+                    try:
+                        os.remove(path)
+                    except OSError:
+                        pass
+            await prod_task
+        await sender_task
+        await reader_task
+    finally:
+        cancel_event.set()
+        for t in (prod_task, sender_task, reader_task):
+            if t and not t.done():
+                t.cancel()
+                try:
+                    await t
+                except (asyncio.CancelledError, Exception):
+                    pass
+        while not audio_q.empty():
+            leftover = audio_q.get_nowait()
+            if leftover and leftover != "DONE":
+                try:
+                    os.remove(leftover)
+                except OSError:
+                    pass
+        await push_state(status="idle")
+
+
 # ---------------- ALUR SUARA ----------------
-async def handle_utterance(vc, text_channel, audio):
+async def handle_utterance(vc, text_channel, uid, display_name, audio):
     mic.state = "thinking"
     try:
+        from holo.ears import _transcribe
+
         text = (await asyncio.to_thread(_transcribe, audio)).strip()
         if len(text) < 2 or text.strip(".,!? ").lower() in HALLUCINATIONS:
             return
-        print(f"[STT] {text}")
-        touch()
-        await text_channel.send(f"you said: {text}")
-
-        reply = timer.handle(text) or await asyncio.to_thread(ask_brain, text)
-        for part in split_message(reply):
-            if part.strip():
-                await text_channel.send(part)
-
-        if vc.is_connected() and reply.strip():
-            await speak_reply(vc, reply)
+        print(f"[STT:{display_name}] {text}")
+        is_owner = uid == OWNER_ID
+        if is_owner:
+            touch()
+            await text_channel.send(f"you said: {text}")
+            timer_reply = timer.handle(text)
+            if timer_reply:
+                await text_channel.send(timer_reply)
+                if vc.is_connected():
+                    await speak_reply(vc, timer_reply)
+                return
+            await stream_and_speak(vc, text_channel, text, user_id="owner")
+        else:
+            await text_channel.send(f"{display_name} said: {text}")
+            await stream_and_speak(vc, text_channel, text, user_id=str(uid), user_name=display_name)
     except Exception as e:
         print(f"[voice turn error: {e}]")
         try:
@@ -361,14 +565,15 @@ async def listen_loop(guild, text_channel):
                 await interrupt(vc)
             continue
 
-        audio = await asyncio.to_thread(take_utterance)
-        if audio is not None:
-            turn_task = asyncio.create_task(handle_utterance(vc, text_channel, audio))
+        utt = await asyncio.to_thread(take_utterance)
+        if utt is not None:
+            uid, display_name, audio = utt
+            turn_task = asyncio.create_task(handle_utterance(vc, text_channel, uid, display_name, audio))
 
 
 # ---------------- VOICE CHANNEL ----------------
 async def join_voice(message):
-    global listener_task
+    global listener_task, active_channel
     if message.guild is None:
         await message.channel.send("perintah ini cuma bisa dipakai di server.")
         return
@@ -377,6 +582,9 @@ async def join_voice(message):
         await message.channel.send("masuk ke voice channel dulu ya.")
         return
     try:
+        active_channel = message.channel
+        # Preload Whisper saat join biar nggak memperlambat startup mode text
+        await asyncio.to_thread(lambda: __import__("holo.ears"))
         vc = message.guild.voice_client
         if vc:
             await vc.move_to(voice.channel)
@@ -437,6 +645,26 @@ def _load_opus():
         except OSError:
             continue
 
+
+async def _send_proactive(reply, target_channel=None):
+    global turn_task
+    ch = target_channel or active_channel
+    if ch is not None:
+        for part in split_message(reply):
+            if part.strip():
+                await ch.send(part)
+    elif OWNER_ID:
+        user = client.get_user(OWNER_ID) or await client.fetch_user(OWNER_ID)
+        for part in split_message(reply):
+            if part.strip():
+                await user.send(part)
+
+    vc = next((g.voice_client for g in client.guilds
+               if g.voice_client and g.voice_client.is_connected()), None)
+    if vc and not (turn_task and not turn_task.done()):
+        turn_task = asyncio.create_task(speak_only(vc, reply))
+
+
 async def reminder_loop():
     global turn_task
     await client.wait_until_ready()
@@ -460,6 +688,7 @@ async def reminder_loop():
         except Exception as e:
             print(f"[reminder error: {e}]")
         await asyncio.sleep(REMIND_CHECK_SEC)
+
 
 # Slash command /holo: bisa dipakai di DM walaupun nggak satu server (lewat User Install)
 @tree.command(name="holo", description="Ngobrol sama Holo")
@@ -510,15 +739,15 @@ async def timer_loop():
             print(f"[timer error: {e}]")
 
 
-def ask_idle():
-    r = requests.post(IDLE_URL, timeout=600)
+def ask_idle(kind="idle", images=None):
+    r = requests.post(IDLE_URL, json={"kind": kind, "images": images or []}, timeout=600)
     r.raise_for_status()
     return r.json()["reply"]
 
 
 async def idle_loop():
     """Ngomong duluan SEKALI kalau owner lama diem, baru boleh lagi setelah owner aktif."""
-    global turn_task, idle_done
+    global idle_done
     await client.wait_until_ready()
     while not client.is_closed():
         await asyncio.sleep(10)
@@ -529,22 +758,86 @@ async def idle_loop():
         idle_done = True
         started = last_activity
         try:
-            reply = await asyncio.to_thread(ask_idle)
+            reply = await asyncio.to_thread(ask_idle, "idle")
             if not reply or last_activity != started:       # owner keburu ngomong: batal
                 continue
-            user = client.get_user(OWNER_ID) or await client.fetch_user(OWNER_ID)
-            await user.send(reply)
             vc = next((g.voice_client for g in client.guilds
                        if g.voice_client and g.voice_client.is_connected()), None)
-            if vc and not (turn_task and not turn_task.done()):
-                turn_task = asyncio.create_task(speak_only(vc, reply))
+            target = active_channel if vc else None
+            await _send_proactive(reply, target_channel=target)
         except Exception as e:
             print(f"[idle error: {e}]")
 
 
+async def watch_loop():
+    """Nonton layar berkala kalau !watch on aktif."""
+    global last_watch
+    await client.wait_until_ready()
+    while not client.is_closed():
+        await asyncio.sleep(5)
+        if not watch_enabled or time.monotonic() - last_watch < watch_interval_sec:
+            continue
+        if turn_task and not turn_task.done():
+            continue
+        last_watch = time.monotonic()
+        try:
+            img = await asyncio.to_thread(grab_screen)
+            reply = await asyncio.to_thread(ask_idle, "watch", [img])
+            if reply:
+                await _send_proactive(reply)
+        except Exception as e:
+            print(f"[watch error: {e}]")
+
+
+async def twitch_loop():
+    """Baca chat Twitch secara berkala saat Holo lagi senggang."""
+    global turn_task
+    await client.wait_until_ready()
+    while not client.is_closed():
+        await asyncio.sleep(max(3, TWITCH_POLL_SEC))
+        if not twitch_reader:
+            continue
+        if (turn_task and not turn_task.done()) or mic.state != "idle":
+            continue
+        picked = twitch_reader.pop_best(BOT_NAME)
+        if not picked:
+            continue
+        chatter, msg = picked
+        try:
+            vc = next((g.voice_client for g in client.guilds
+                       if g.voice_client and g.voice_client.is_connected()), None)
+            prefix = f"**[Twitch] {chatter}:** {msg}\n"
+            if vc:
+                turn_task = asyncio.create_task(
+                    stream_and_speak(vc, active_channel, msg, user_id="twitch_chat",
+                                     user_name=chatter, prefix=prefix)
+                )
+            elif active_channel is not None:
+                reply = await asyncio.to_thread(ask_brain, msg, "twitch_chat", chatter)
+                if reply:
+                    for part in split_message(prefix + reply):
+                        if part.strip():
+                            await active_channel.send(part)
+        except Exception as e:
+            print(f"[twitch loop error: {e}]")
+
+
+async def _is_reply_to_bot(message):
+    ref = message.reference
+    if not ref:
+        return False
+    if ref.resolved is not None:
+        return getattr(ref.resolved, "author", None) == client.user
+    try:
+        target = await message.channel.fetch_message(ref.message_id)
+        return target.author == client.user
+    except Exception:
+        return False
+
+
 @client.event
 async def on_ready():
-    global reminder_task, timer_task, idle_task
+    global reminder_task, timer_task, idle_task, watch_task, twitch_task, twitch_reader
     _load_opus()
     try:
         await tree.sync()
@@ -558,11 +851,19 @@ async def on_ready():
         timer_task = asyncio.create_task(timer_loop())
     if IDLE_MINUTES > 0 and (idle_task is None or idle_task.done()):
         idle_task = asyncio.create_task(idle_loop())
+    if watch_task is None or watch_task.done():
+        watch_task = asyncio.create_task(watch_loop())
+    if TWITCH_CHANNEL:
+        if twitch_reader is None:
+            twitch_reader = TwitchChatReader(TWITCH_CHANNEL)
+            twitch_reader.start()
+        if twitch_task is None or twitch_task.done():
+            twitch_task = asyncio.create_task(twitch_loop())
 
 
 @client.event
 async def on_message(message):
-    global turn_task
+    global turn_task, active_channel, watch_enabled, watch_interval_sec, last_watch
     if message.author.bot or message.author.id not in ALLOWED:
         return
 
@@ -577,9 +878,7 @@ async def on_message(message):
         in_dm = message.guild is None
         mentioned = client.user in message.mentions
         named = bool(NAME_RE.search(text))
-        replied = False
-        if message.reference and message.reference.resolved is not None:
-            replied = getattr(message.reference.resolved, "author", None) == client.user
+        replied = await _is_reply_to_bot(message)
         if not (in_dm or mentioned or named or replied):
             return
         text = re.sub(rf"<@!?{client.user.id}>", "", text).strip()
@@ -597,13 +896,16 @@ async def on_message(message):
                 await message.channel.send(part)
         return
 
+    if message.guild is not None:
+        active_channel = message.channel
+
     images = await handle_attachments(message)
     if not text:
         if not images:
             return
         text = DEFAULT_IMAGE_TEXT
 
-    # ---- owner: sama kayak sebelumnya ----
+    # ---- owner ----
     touch()
     low = text.lower()
     if low == "!join":
@@ -620,6 +922,37 @@ async def on_message(message):
             vc.play(discord.FFmpegPCMAudio("sine=frequency=440:duration=3", before_options="-f lavfi"))
         return
 
+    if low == "!watch" or low.startswith("!watch "):
+        parts = low.split()
+        if len(parts) == 1:
+            try:
+                async with message.channel.typing():
+                    img = await asyncio.to_thread(grab_screen)
+                    reply = await asyncio.to_thread(ask_idle, "watch", [img])
+            except Exception as e:
+                await message.channel.send(f"(gagal lihat layar: {e})")
+                return
+            if reply:
+                await _send_proactive(reply, target_channel=message.channel)
+            else:
+                await message.channel.send("(lagi mode study atau nggak ada komentar.)")
+            return
+        if parts[1] == "on":
+            mins = WATCH_MINUTES
+            if len(parts) >= 3 and parts[2].isdigit():
+                mins = max(1, int(parts[2]))
+            watch_interval_sec = mins * 60
+            watch_enabled = True
+            last_watch = time.monotonic()
+            await message.channel.send(f"siap, aku ikut nonton layar tiap {mins} menit.")
+            return
+        if parts[1] == "off":
+            watch_enabled = False
+            await message.channel.send("ok, mode nonton layar dimatiin.")
+            return
+        await message.channel.send("contoh: `!watch` (sekali), `!watch on 2`, `!watch off`")
+        return
+
     timer_reply = timer.handle(text) if not images else None
     if timer_reply:
         await message.channel.send(timer_reply)
@@ -627,6 +960,11 @@ async def on_message(message):
 
     if text.startswith("!"):
         text = "/" + text[1:]
+
+    vc = message.guild.voice_client if message.guild else None
+    if vc and vc.is_connected() and not text.startswith("/") and not (turn_task and not turn_task.done()):
+        turn_task = asyncio.create_task(stream_and_speak(vc, message.channel, text, images=images))
+        return
 
     try:
         async with message.channel.typing():
@@ -638,11 +976,6 @@ async def on_message(message):
     for part in split_message(reply):
         if part.strip():
             await message.channel.send(part)
-
-    vc = message.guild.voice_client if message.guild else None
-    if vc and vc.is_connected() and reply.strip() and not text.startswith("/"):
-        if not (turn_task and not turn_task.done()):
-            turn_task = asyncio.create_task(speak_only(vc, reply))
 
 
 def main():

@@ -12,25 +12,30 @@
 ## Struktur Folder
 
 ```text
-Holo-main/
+Holo-share/
 ├── .env.example          # Template konfigurasi (copy -> .env)
 ├── requirements.txt      # Daftar library Python
 ├── README.md             # Ringkasan project
 ├── TUTORIAL.md           # Panduan instalasi & menjalankan (macOS & Windows)
+├── start.bat             # Launcher sekali klik (Windows)
 ├── run_server.py         # Jalankan Brain Server (FastAPI)
 ├── run_bot.py            # Jalankan Discord Bot
 ├── run_cli.py            # Jalankan mode Terminal (CLI)
+├── tune_rvc.py           # Uji beberapa nilai transpose RVC
 ├── holo/                 # Kode inti aplikasi
 │   ├── config.py         # Loader .env & konfigurasi
 │   ├── brain.py          # Otak LLM, persona, memori, jadwal
-│   ├── brain_server.py   # FastAPI server (/chat, /chat_stream)
-│   ├── discord_bot.py    # Discord bot (text & voice)
+│   ├── brain_server.py   # FastAPI server (/chat, /chat_stream, /idle, /overlay)
+│   ├── discord_bot.py    # Discord bot (text, multi-speaker voice, watch)
+│   ├── live_chat.py      # Pembaca chat Twitch (opsional)
 │   ├── cli_client.py     # Client terminal
 │   ├── ears.py           # Speech-to-Text (Faster-Whisper)
 │   ├── voice.py          # Text-to-Speech (Edge-TTS / VOICEVOX)
 │   ├── rvc.py            # Client RVC Voice Conversion
 │   ├── longmem.py        # Memori jangka panjang (SQLite + embedding)
-│   └── schedule.py       # Pencatat jadwal
+│   ├── schedule.py       # Pencatat jadwal & reminder
+│   ├── timer.py          # Timer & alarm
+│   └── tools.py          # Web, search, RAG file, vision & screenshot
 ├── data/                 # Data runtime (otomatis dibuat, tidak di-commit ke Git)
 └── notebooks/            # Notebook training model suara RVC (opsional)
 ```
@@ -59,13 +64,21 @@ Ringkasnya:
    ```
 
 ## Command Discord (Owner)
-- `!join` — Holo masuk ke voice channel tempat kamu berada
+- `!join` — Holo masuk ke voice channel tempat kamu berada (mendukung owner + teman di `DISCORD_FRIEND_IDS`)
 - `!leave` — Holo keluar dari voice channel
 - `!beep` — Tes output audio di voice channel
+- `!watch` / `!watch on [menit]` / `!watch off` — Lihat layar sekali atau berkala dan beri reaksi
+- `!timer 25 menit belajar` / `!alarm jam 07.00` / `!timers` / `!cancel N` — Timer & alarm
+- `!study` / `!chat` / `!mode` — Pindah mode belajar step-by-step atau ngobrol santai
+- `!docs` / `!deldoc N` — Lihat atau hapus file materi di RAG (`data/docs.db`)
 - `!add YYYY-MM-DD jenis judul` — Tambah jadwal (contoh: `!add 2026-12-20 exam UTS Kalkulus`)
 - `!list` — Lihat daftar jadwal
 - `!done N` — Tandai jadwal nomor `N` selesai
-- `!help` — Lihat daftar command jadwal
+- `!help` — Lihat daftar command
+
+## Fitur Tambahan (Stream / OBS / Twitch)
+- **OBS Overlay**: Buka `http://127.0.0.1:8000/overlay` di OBS Browser Source untuk menampilkan status + subtitle Holo (taruh `idle.png`, `thinking.png`, `speaking.png` di `data/avatar/` jika ingin pakai PNGTuber).
+- **Twitch Live Chat**: Isi `TWITCH_CHANNEL=nama_channel` di `.env` agar Holo membaca dan membalas chat penonton saat senggang.
 
 
 ## Bagian Tools

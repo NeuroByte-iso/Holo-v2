@@ -25,6 +25,7 @@ langdetect
 
 # Tools (web, file, gambar)
 beautifulsoup4
+ddgs
 pypdf
 python-docx
 python-pptx

@@ -116,6 +116,27 @@ def user_language(text):
 
 
 SENTENCE_END = re.compile(r"(?<=[.!?。！？])\s*")
+EMOJI_RE = re.compile(
+    "["
+    "\U0001F300-\U0001FAFF"
+    "\U0001F000-\U0001F2FF"
+    "\U0001F1E6-\U0001F1FF"
+    "\u2600-\u27BF"
+    "\u2B00-\u2BFF"
+    "\u200d\ufe0f\u20e3"
+    "]+",
+    flags=re.UNICODE,
+)
+
+
+def clean_reply(text):
+    """Hapus emoji liar biar tidak ngotorin teks Discord maupun memori."""
+    text = EMOJI_RE.sub("", text)
+    text = re.sub(r"[^\S\n]{2,}", " ", text)
+    text = re.sub(r"[^\S\n]+\n", "\n", text)
+    text = re.sub(r"[^\S\n]+([.!?])", r"\1", text)
+    return text.strip()
+
 
 HELP_TEXT = (
     "/add YYYY-MM-DD jenis judul   contoh: /add 2026-12-05 exam UTS Calculus\n"
@@ -126,9 +147,10 @@ HELP_TEXT = (
     "/docs                         lihat file yang sudah dibaca\n"
     "/deldoc N                     hapus file N dari ingatan\n"
     "/mode                         cek mode sekarang\n"
+    "/watch [on [menit] | off]     nonton layar sekarang atau berkala\n"
     "/help                         tampilkan ini\n"
     "\n"
-    "Di Discord pakai ! (contoh: !study, !help)\n"
+    "Di Discord pakai ! (contoh: !study, !watch, !help)\n"
     "\n"
     "Tools (khusus owner, lewat Discord):\n"
     "- Foto soal: kirim foto + 'kerjain step by step'\n"
@@ -241,6 +263,7 @@ def chat_once(messages, json_mode=False, temperature=None):
 
 # ---------------- MEMORI ----------------
 OWNER_KEY = "owner"
+LIVE_CHAT_KEY = "twitch_chat"
 MEM_DIR = data_path("memories")
 _mems = {}
 
@@ -307,6 +330,13 @@ def build_messages(memory, uid=OWNER_KEY, name="", extra=""):
                 "\n\nUpcoming schedule and deadlines (mention only when relevant or when asked, "
                 "never recite the whole list unprompted):\n" + sched
             )
+    elif uid == LIVE_CHAT_KEY:
+        who = name or "a viewer"
+        system += (
+            f"\n\nYou are replying to {who} from livestream chat. This is NOT {OWNER_NAME}. "
+            "Keep it punchy, playful, and short (1 to 2 spoken sentences). "
+            f"Never share anything about {OWNER_NAME}'s schedule, deadlines, or private life."
+        )
     else:
         who = name or "someone"
         system += (
@@ -360,16 +390,30 @@ def summarize(memory):
     transcript = "\n".join([f"{msg['role']}: {msg['content']}" for msg in old])
 
     prompt = (
-        "Update the memory notes below using the new conversation. "
-        "Keep names, facts about people, and important details. "
-        "Do not write notes about how the assistant talks or its personality. "
-        "Max 8 short bullet points. Output only the notes.\n\n"
-        f"Current notes: {memory['summary'] or '(none)'}\n\n"
-        f"New conversation:\n{transcript}\n\n"
+        "Update the user's memory using the new conversation. Reply ONLY with JSON: "
+        '{"profile": "...", "summary": "..."}.\n'
+        "- profile: durable facts about the user (name, major/job, hobbies, likes/dislikes, habits, "
+        "people/pets, inside jokes). Preserve existing facts unless corrected. Max 6 short facts in one string. "
+        "Do not write notes about the assistant's style or personality.\n"
+        "- summary: recent events and conversation topics. Max 8 short bullet points.\n\n"
+        f"Current profile: {memory.get('profile') or '(none)'}\n"
+        f"Current summary: {memory.get('summary') or '(none)'}\n\n"
+        f"New conversation:\n{transcript}\n"
     )
 
-    new_summary = chat_once([{"role": "user", "content": prompt}])
-    memory["summary"] = new_summary
+    raw = chat_once([{"role": "user", "content": prompt}], json_mode=True)
+    try:
+        data = json.loads(raw)
+        if isinstance(data, dict):
+            if data.get("profile"):
+                memory["profile"] = str(data["profile"]).strip()
+            if data.get("summary"):
+                memory["summary"] = str(data["summary"]).strip()
+        else:
+            memory["summary"] = raw.strip()
+    except Exception:
+        if raw.strip():
+            memory["summary"] = raw.strip()
     memory["messages"] = memory["messages"][-KEEP_RECENT:]
 
 
@@ -501,7 +545,8 @@ def fix_gdoc_links(text):
 
 
 # ---------------- OTAK ----------------
-def generate_reply(user_text, on_piece=None, speak_out=False, user_id=OWNER_KEY, user_name="", images=None):
+def generate_reply(user_text, on_piece=None, speak_out=False, user_id=OWNER_KEY, user_name="", images=None,
+                   cancel_event=None):
     if speak_out:
         from holo.voice import speak, wait_until_done
 
@@ -520,6 +565,11 @@ def generate_reply(user_text, on_piece=None, speak_out=False, user_id=OWNER_KEY,
 
     try:
         for piece in chat_stream(build_messages(mem, user_id, user_name, extra)):
+            if cancel_event and cancel_event.is_set():
+                break
+            piece = EMOJI_RE.sub("", piece)
+            if not piece:
+                continue
             reply += piece
             if on_piece:
                 on_piece(piece)
@@ -539,17 +589,21 @@ def generate_reply(user_text, on_piece=None, speak_out=False, user_id=OWNER_KEY,
         mem["messages"].pop()
         raise
 
-    if speak_out:
+    interrupted = bool(cancel_event and cancel_event.is_set())
+
+    if speak_out and not interrupted:
         final = (pending + buffer).strip()
         if final:
             speak(final)
         wait_until_done()
 
-    if not reply.strip():
+    reply = clean_reply(reply)
+    if not reply:
         mem["messages"].pop()
         return ""
 
-    mem["messages"].append({"role": "assistant", "content": reply})
+    saved_reply = f"{reply} [interrupted]" if interrupted else reply
+    mem["messages"].append({"role": "assistant", "content": saved_reply})
 
     note = mem.get("image_note")                  # deskripsi gambar "kadaluarsa" setelah beberapa giliran
     if note:
@@ -557,7 +611,8 @@ def generate_reply(user_text, on_piece=None, speak_out=False, user_id=OWNER_KEY,
         if note["ttl"] <= 0:
             mem.pop("image_note")
 
-    longmem.save_async(user_text, reply, user_id)
+    if not interrupted:
+        longmem.save_async(user_text, reply, user_id)
     if len(mem["messages"]) > MAX_MESSAGES:
         try:
             summarize(mem)
@@ -588,7 +643,7 @@ def generate_idle(kind="idle", images=None):
     lang = user_language(last_user) if last_user else "Indonesian"
     msgs.append({"role": "system", "content": f"{REMINDER} {nudge} Reply in {lang} only."})
 
-    reply = "".join(chat_stream(msgs)).strip()
+    reply = clean_reply("".join(chat_stream(msgs)))
     if not reply:
         return ""
 
