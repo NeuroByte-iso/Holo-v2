@@ -14,6 +14,7 @@ from faster_whisper.vad import VadOptions, get_speech_timestamps
 from holo import timer
 from holo.config import env_bool, env_int, env_int_set
 from holo.live_chat import TwitchChatReader
+from holo.osu import OsuWatcher
 from holo.voice import synth_file
 from holo.schedule import reminders_to_send, mark_reminded, reminder_text
 from holo.tools import grab_screen, prep_image, SUPPORTED_DOCS, UPLOAD_DIR
@@ -28,13 +29,15 @@ STREAM_URL = BASE_URL + "/chat_stream"
 INGEST_URL = BASE_URL + "/ingest"
 IDLE_URL = BASE_URL + "/idle"
 STATE_URL = BASE_URL + "/state"
-SENTENCE_END = re.compile(r"(?<=[.!?。！？])\s*")
+SENTENCE_END = re.compile(r"(?<=[.!?])\s+|(?<=[。！？])\s*")
 
 IMAGE_EXT = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
 IDLE_MINUTES = env_int("IDLE_MINUTES", 15)      # 0 = matiin idle chatter
 WATCH_MINUTES = env_int("WATCH_MINUTES", 2)     # jeda default !watch on
 TWITCH_CHANNEL = os.environ.get("TWITCH_CHANNEL", "").strip()
 TWITCH_POLL_SEC = env_int("TWITCH_POLL_SEC", 12)
+OSU_ON = env_bool("OSU_ON", False)              # nyalain komentator osu! (butuh tosu jalan)
+OSU_STALE_SEC = 20                              # event non-penting yang lebih tua dari ini dibuang
 DEFAULT_IMAGE_TEXT = "Tolong lihat gambar ini dan jelasin."
 MAX_UPLOAD = 20 * 1024 * 1024
 
@@ -75,6 +78,10 @@ idle_task = None
 watch_task = None
 twitch_task = None
 twitch_reader = None
+osu_watcher = None
+osu_task = None
+osu_q = asyncio.Queue()
+osu_enabled = True
 active_channel = None
 watch_enabled = False
 watch_interval_sec = max(1, WATCH_MINUTES) * 60
@@ -739,8 +746,8 @@ async def timer_loop():
             print(f"[timer error: {e}]")
 
 
-def ask_idle(kind="idle", images=None):
-    r = requests.post(IDLE_URL, json={"kind": kind, "images": images or []}, timeout=600)
+def ask_idle(kind="idle", images=None, text=""):
+    r = requests.post(IDLE_URL, json={"kind": kind, "images": images or [], "text": text}, timeout=600)
     r.raise_for_status()
     return r.json()["reply"]
 
@@ -752,6 +759,8 @@ async def idle_loop():
     while not client.is_closed():
         await asyncio.sleep(10)
         if idle_done or time.monotonic() - last_activity < IDLE_MINUTES * 60:
+            continue
+        if osu_watcher and osu_watcher.playing:       # lagi main osu!: jangan ngajak ngobrol
             continue
         if turn_task and not turn_task.done():
             continue
@@ -787,6 +796,45 @@ async def watch_loop():
                 await _send_proactive(reply)
         except Exception as e:
             print(f"[watch error: {e}]")
+
+
+async def _osu_say(reply):
+    global turn_task
+    vc = next((g.voice_client for g in client.guilds
+               if g.voice_client and g.voice_client.is_connected()), None)
+    if vc:
+        if not (turn_task and not turn_task.done()):
+            turn_task = asyncio.create_task(speak_only(vc, reply))
+    elif active_channel is not None:
+        await active_channel.send(reply)
+
+
+def _busy():
+    return bool(turn_task and not turn_task.done()) or mic.state != "idle"
+
+
+async def osu_loop():
+    """Terima event dari tosu, komentarin kalau Holo lagi senggang."""
+    await client.wait_until_ready()
+    while not client.is_closed():
+        ts, kind, text = await osu_q.get()
+        if not osu_enabled:
+            continue
+        important = kind in ("start", "result")
+        if not important and time.monotonic() - ts > OSU_STALE_SEC:
+            continue
+        waited = 0.0
+        while _busy() and important and waited < 30:      # start/result boleh nunggu, sisanya dibuang
+            await asyncio.sleep(0.5)
+            waited += 0.5
+        if _busy():
+            continue
+        try:
+            reply = await asyncio.to_thread(ask_idle, "osu", None, text)
+            if reply:
+                await _osu_say(reply)
+        except Exception as e:
+            print(f"[osu error: {e}]")
 
 
 async def twitch_loop():
@@ -838,6 +886,7 @@ async def _is_reply_to_bot(message):
 @client.event
 async def on_ready():
     global reminder_task, timer_task, idle_task, watch_task, twitch_task, twitch_reader
+    global osu_watcher, osu_task
     _load_opus()
     try:
         await tree.sync()
@@ -859,11 +908,19 @@ async def on_ready():
             twitch_reader.start()
         if twitch_task is None or twitch_task.done():
             twitch_task = asyncio.create_task(twitch_loop())
+    if OSU_ON and osu_watcher is None:
+        loop = asyncio.get_running_loop()
+        osu_watcher = OsuWatcher(
+            lambda kind, text: loop.call_soon_threadsafe(
+                osu_q.put_nowait, (time.monotonic(), kind, text)))
+        osu_watcher.start()
+        osu_task = asyncio.create_task(osu_loop())
+        print("[osu] komentator nyala, nunggu tosu...")
 
 
 @client.event
 async def on_message(message):
-    global turn_task, active_channel, watch_enabled, watch_interval_sec, last_watch
+    global turn_task, active_channel, watch_enabled, watch_interval_sec, last_watch, osu_enabled
     if message.author.bot or message.author.id not in ALLOWED:
         return
 
@@ -951,6 +1008,11 @@ async def on_message(message):
             await message.channel.send("ok, mode nonton layar dimatiin.")
             return
         await message.channel.send("contoh: `!watch` (sekali), `!watch on 2`, `!watch off`")
+        return
+
+    if low in ("!osu on", "!osu off"):
+        osu_enabled = low.endswith("on")
+        await message.channel.send("komentar osu! " + ("nyala." if osu_enabled else "mati."))
         return
 
     timer_reply = timer.handle(text) if not images else None
