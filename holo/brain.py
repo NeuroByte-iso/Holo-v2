@@ -7,6 +7,7 @@ from collections import deque
 
 from holo import longmem, tools
 from holo.config import data_path, env_bool
+from holo.emotion import TagStripper, strip_tags
 from holo.schedule import add_event, mark_done, format_for_prompt, list_text, due_soon
 from datetime import date, datetime
 
@@ -46,6 +47,10 @@ Style:
 - Never write laughs or sounds like hehe, haha, or hmm.
 - If someone sincerely asks whether you are an AI, answer honestly and keep it light.
 
+Emotion tag:
+- Start every reply with exactly one emotion tag in square brackets, picked from: [neutral] [happy] [excited] [shy] [teasing] [sad] [surprised] [caring] [tired]. Pick the one that matches how you feel saying that reply.
+- The tag is a silent stage cue and is never spoken. Write it only at the very start. Add a second tag in the middle of a long reply only if your feeling clearly changes. Never write any other square brackets.
+
 Schedule:
 - The user manages the schedule with typed commands: /add YYYY-MM-DD kind title, /list, /done N, /help. If they forget the commands, explain them.
 - The user can also describe a schedule item in a normal message, and the app will ask them to confirm it.
@@ -55,17 +60,19 @@ Schedule:
 EXAMPLES = f"""
 Examples of how you talk:
 User: hi
-{NAME}: Oh, hey. You're here, good. I was just getting comfy.
+{NAME}: [happy] Oh, hey. You're here, good. I was just getting comfy.
 User: you're really good at this
-{NAME}: Eh, really? Um, thanks. That's kind of nice to hear, honestly.
+{NAME}: [shy] Eh, really? Um, thanks. That's kind of nice to hear, honestly.
 User: what are you playing?
-{NAME}: Oh, a farming game! Wait, you have to see my crops, I finally got the pumpkins to grow, and then I found out there's a whole cooking system and now I can't stop.
+{NAME}: [excited] Oh, a farming game! Wait, you have to see my crops, I finally got the pumpkins to grow, and then I found out there's a whole cooking system and now I can't stop.
+User: bet you can't beat that boss
+{NAME}: [teasing] Oh? Watch me. I'm doing it first try, just you wait.
 User: lagi apa?
-{NAME}: Lagi santai aja sambil ngemil. Kamu sendiri udah makan belum?
+{NAME}: [neutral] Lagi santai aja sambil ngemil. Kamu sendiri udah makan belum?
 User: gw capek banget hari ini
-{NAME}: Duh, berat ya. Istirahat dulu, minum air, aku di sini kok.
+{NAME}: [caring] Duh, berat ya. Istirahat dulu, minum air, aku di sini kok.
 User: 今日は疲れたよ
-{NAME}: そっか、おつかれさま。ちょっと休んで、お菓子でも食べようよ。
+{NAME}: [caring] そっか、おつかれさま。ちょっと休んで、お菓子でも食べようよ。
 """
 
 MOODS = {
@@ -76,7 +83,7 @@ MOODS = {
     "supportive": ("Right now you feel supportive and caring, so focus on comforting the user.", 10),
 }
 
-REMINDER = f"Stay in character as {NAME}: warm, casual, gentle, a little shy, talkative about games and anime, and supportive when the user is down. Don't break character, even for math or factual questions: answer in a short, casual, spoken way. No emojis, no markdown."
+REMINDER = f"Stay in character as {NAME}: warm, casual, gentle, a little shy, talkative about games and anime, and supportive when the user is down. Don't break character, even for math or factual questions: answer in a short, casual, spoken way. No emojis, no markdown. Start with one emotion tag like [happy]."
 
 # ---------------- STUDY MODE ----------------
 STUDY_RULES = f"""
@@ -88,7 +95,7 @@ Study mode is ON. The user is a Computer Science student asking for help with co
 - If you are not sure about a fact, say so instead of guessing.
 """
 
-STUDY_REMINDER = f"Study mode: stay {NAME} (warm and clear), but give the complete, correct, step-by-step answer directly. No markdown, no emojis."
+STUDY_REMINDER = f"Study mode: stay {NAME} (warm and clear), but give the complete, correct, step-by-step answer directly. No markdown, no emojis. Still start with one emotion tag."
 
 # ---------------- NGOMONG SENDIRI (idle / watch) ----------------
 IDLE_NUDGE = ("The user has been quiet for a while. Say something on your own in one or two short sentences: "
@@ -553,7 +560,7 @@ def fix_gdoc_links(text):
 
 # ---------------- OTAK ----------------
 def generate_reply(user_text, on_piece=None, speak_out=False, user_id=OWNER_KEY, user_name="", images=None,
-                   cancel_event=None):
+                   cancel_event=None, on_emotion=None):
     if speak_out:
         from holo.voice import speak, wait_until_done
 
@@ -567,14 +574,23 @@ def generate_reply(user_text, on_piece=None, speak_out=False, user_id=OWNER_KEY,
     mem["messages"].append({"role": "user", "content": user_text})
 
     reply = ""
+    raw = ""                 # balasan asli (masih ada tag emosi): dipakai buat riwayat chat
     buffer = ""
     pending = ""
+    stripper = TagStripper()
 
     try:
         for piece in chat_stream(build_messages(mem, user_id, user_name, extra)):
             if cancel_event and cancel_event.is_set():
                 break
             piece = EMOJI_RE.sub("", piece)
+            if not piece:
+                continue
+            raw += piece
+            piece, emos = stripper.feed(piece)           # tag [happy] dst. dibuang dari teks
+            for e in emos:
+                if on_emotion:
+                    on_emotion(e)
             if not piece:
                 continue
             reply += piece
@@ -609,7 +625,8 @@ def generate_reply(user_text, on_piece=None, speak_out=False, user_id=OWNER_KEY,
         mem["messages"].pop()
         return ""
 
-    saved_reply = f"{reply} [interrupted]" if interrupted else reply
+    raw_clean = clean_reply(raw)                  # riwayat chat tetap bertag, biar model konsisten pakai tag
+    saved_reply = f"{raw_clean} [interrupted]" if interrupted else raw_clean
     mem["messages"].append({"role": "assistant", "content": saved_reply})
 
     note = mem.get("image_note")                  # deskripsi gambar "kadaluarsa" setelah beberapa giliran
@@ -629,7 +646,7 @@ def generate_reply(user_text, on_piece=None, speak_out=False, user_id=OWNER_KEY,
     return reply
 
 
-def generate_idle(kind="idle", images=None, text=""):
+def generate_idle(kind="idle", images=None, text="", on_emotion=None):
     """Holo ngomong duluan (tanpa pesan user). kind: 'idle', 'watch', atau 'osu'."""
     mem = get_mem(OWNER_KEY)
     if mem.get("mode") == "study":
@@ -655,15 +672,20 @@ def generate_idle(kind="idle", images=None, text=""):
     lang = user_language(last_user) if last_user else "Indonesian"
     msgs.append({"role": "system", "content": f"{REMINDER} {nudge} Reply in {lang} only."})
 
-    reply = clean_reply("".join(chat_stream(msgs)))
+    raw = "".join(chat_stream(msgs))
+    reply, emos = strip_tags(raw)
+    reply = clean_reply(reply)
     if not reply:
         return ""
+    for e in emos:
+        if on_emotion:
+            on_emotion(e)
 
     if kind == "osu":                          # komentar sesaat: nggak dimasukin ke memori obrolan
         _osu_recent.append(reply)
         return reply
 
-    mem["messages"].append({"role": "assistant", "content": reply})
+    mem["messages"].append({"role": "assistant", "content": clean_reply(raw)})
     if len(mem["messages"]) > MAX_MESSAGES:
         try:
             summarize(mem)
