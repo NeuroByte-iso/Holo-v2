@@ -9,6 +9,7 @@ from pydantic import BaseModel
 
 from holo import brain, tools
 from holo.config import data_path
+from holo.emotion import EMOTIONS
 
 app = FastAPI()
 turn_lock = threading.Lock()
@@ -19,11 +20,12 @@ _live_state = {
     "status": "idle",       # idle | thinking | speaking
     "text": "",
     "speaker": "",
+    "emotion": "neutral",   # salah satu dari holo.emotion.EMOTIONS
     "updated": time.time(),
 }
 
 
-def _set_state(status=None, text=None, speaker=None):
+def _set_state(status=None, text=None, speaker=None, emotion=None):
     with _state_lock:
         if status is not None:
             _live_state["status"] = status
@@ -31,6 +33,8 @@ def _set_state(status=None, text=None, speaker=None):
             _live_state["text"] = text
         if speaker is not None:
             _live_state["speaker"] = speaker
+        if emotion in EMOTIONS:
+            _live_state["emotion"] = emotion
         _live_state["updated"] = time.time()
 
 
@@ -53,6 +57,7 @@ class StateIn(BaseModel):
     status: str | None = None
     text: str | None = None
     speaker: str | None = None
+    emotion: str | None = None
 
 
 class IngestIn(BaseModel):
@@ -62,12 +67,13 @@ class IngestIn(BaseModel):
 
 def run_turn(text, speak, on_piece=None, user_id="owner", user_name="", images=None, cancel_event=None):
     with turn_lock:
-        _set_state(status="thinking", speaker=user_name or user_id)
+        _set_state(status="thinking", speaker=user_name or user_id, emotion="neutral")
         try:
             reply = brain.generate_reply(
                 text, on_piece=on_piece, speak_out=speak,
                 user_id=user_id, user_name=user_name, images=images,
                 cancel_event=cancel_event,
+                on_emotion=lambda e: _set_state(emotion=e),
             )
             if reply:
                 _set_state(text=reply)
@@ -92,14 +98,14 @@ def get_state():
 
 @app.post("/state")
 def update_state(body: StateIn):
-    _set_state(status=body.status, text=body.text, speaker=body.speaker)
+    _set_state(status=body.status, text=body.text, speaker=body.speaker, emotion=body.emotion)
     with _state_lock:
         return dict(_live_state)
 
 
 @app.get("/avatar/{name}.png")
 def get_avatar(name: str):
-    if name not in ("idle", "thinking", "speaking"):
+    if name not in ("idle", "thinking", "speaking", *EMOTIONS):
         raise HTTPException(status_code=404, detail="avatar state not found")
     path = os.path.join(AVATAR_DIR, f"{name}.png")
     if not os.path.exists(path):
@@ -120,8 +126,16 @@ _OVERLAY_HTML = """<!doctype html>
             overflow: hidden; flex-shrink: 0; transition: transform .15s ease, border-color .2s ease; }
   .avatar.speaking { transform: translateY(-6px) scale(1.03); border-color: #7ee787; }
   .avatar.thinking { border-color: #f2cc60; }
+  .avatar.speaking.emo-happy { border-color: #ffd866; }
+  .avatar.speaking.emo-excited { border-color: #ff9f43; }
+  .avatar.speaking.emo-shy { border-color: #ff8fb1; }
+  .avatar.speaking.emo-teasing { border-color: #c792ea; }
+  .avatar.speaking.emo-sad { border-color: #6c9bd2; }
+  .avatar.speaking.emo-surprised { border-color: #5ee6ff; }
+  .avatar.speaking.emo-caring { border-color: #8ee4af; }
+  .avatar.speaking.emo-tired { border-color: #9aa0a6; }
   .avatar img { width: 100%; height: 100%; object-fit: cover; display: none; }
-  .badge { font-size: 13px; letter-spacing: .08em; text-transform: uppercase; opacity: .85; padding: 8px 12px; }
+  .badge { font-size: 13px; letter-spacing: .08em; text-transform: uppercase; opacity: .85; padding: 8px 12px; text-align: center; }
   .box { background: rgba(15, 17, 26, 0.82); border: 1px solid rgba(255,255,255,0.15); border-radius: 16px;
          padding: 14px 18px; max-width: 780px; box-shadow: 0 8px 28px rgba(0,0,0,.35); }
   .name { font-size: 13px; font-weight: 700; color: #a5d6ff; margin-bottom: 4px; }
@@ -130,10 +144,8 @@ _OVERLAY_HTML = """<!doctype html>
 </head>
 <body>
 <div class="wrap">
-  <div id="avatar" class="avatar idle">
-    <img id="img-idle" src="/avatar/idle.png" alt="idle">
-    <img id="img-thinking" src="/avatar/thinking.png" alt="thinking">
-    <img id="img-speaking" src="/avatar/speaking.png" alt="speaking">
+  <div id="avatar" class="avatar idle emo-neutral">
+    <img id="img" alt="">
     <div id="fallback" class="badge">HOLO: IDLE</div>
   </div>
   <div id="box" class="box" style="display:none;">
@@ -142,36 +154,43 @@ _OVERLAY_HTML = """<!doctype html>
   </div>
 </div>
 <script>
-const imgs = {
-  idle: document.getElementById("img-idle"),
-  thinking: document.getElementById("img-thinking"),
-  speaking: document.getElementById("img-speaking"),
-};
-const loaded = {};
-for (const [k, el] of Object.entries(imgs)) {
-  el.onload = () => { loaded[k] = true; };
-  el.onerror = () => { loaded[k] = false; };
+// Gambar opsional di data/avatar/: idle.png, thinking.png, speaking.png,
+// dan per emosi: neutral/happy/excited/shy/teasing/sad/surprised/caring/tired.png
+const ok = {};
+let current = "";
+function probe(name) {
+  if (name in ok) return;
+  ok[name] = false;
+  const im = new Image();
+  im.onload = () => { ok[name] = true; };
+  im.src = "/avatar/" + name + ".png";
+}
+function candidates(st, emo) {
+  if (st === "speaking") return [emo, "speaking", "idle"];
+  if (st === "thinking") return ["thinking", "idle"];
+  return ["idle"];
 }
 async function poll() {
   try {
     const r = await fetch("/state");
     const s = await r.json();
     const st = ["idle", "thinking", "speaking"].includes(s.status) ? s.status : "idle";
-    const av = document.getElementById("avatar");
-    av.className = "avatar " + st;
+    const emo = s.emotion || "neutral";
+    document.getElementById("avatar").className = "avatar " + st + " emo-" + emo;
+    const list = candidates(st, emo);
+    list.forEach(probe);
+    const pick = list.find(n => ok[n]);
+    const img = document.getElementById("img");
     const fb = document.getElementById("fallback");
-    let shown = false;
-    for (const [k, el] of Object.entries(imgs)) {
-      const ok = k === st && loaded[k];
-      el.style.display = ok ? "block" : "none";
-      if (ok) shown = true;
+    if (pick) {
+      if (pick !== current) { img.src = "/avatar/" + pick + ".png"; current = pick; }
+      img.style.display = "block";
+      fb.style.display = "none";
+    } else {
+      img.style.display = "none";
+      fb.style.display = "block";
+      fb.textContent = "HOLO: " + st.toUpperCase() + (st === "speaking" ? " (" + emo.toUpperCase() + ")" : "");
     }
-    if (!shown && loaded.idle) {
-      imgs.idle.style.display = "block";
-      shown = true;
-    }
-    fb.style.display = shown ? "none" : "block";
-    fb.textContent = "HOLO: " + st.toUpperCase();
     const box = document.getElementById("box");
     const txt = document.getElementById("text");
     if (s.text) {
@@ -266,8 +285,9 @@ def idle(body: IdleIn = Body(default_factory=IdleIn)):
         images = body.images
         if kind == "watch" and not images:
             images = [tools.grab_screen()]
-        _set_state(status="thinking", speaker="owner")
-        reply = brain.generate_idle(kind=kind, images=images, text=event_text)
+        _set_state(status="thinking", speaker="owner", emotion="neutral")
+        reply = brain.generate_idle(kind=kind, images=images, text=event_text,
+                                    on_emotion=lambda e: _set_state(emotion=e))
         if reply:
             _set_state(text=reply)
         return {"reply": reply}
