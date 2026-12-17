@@ -12,13 +12,19 @@ SCHEDULE_FILE = data_path("schedule.json")
 
 
 # ---------------- NOTION (opsional) ----------------
-# Aktif kalau dua variabel ini diisi di .env. Kolom database: Name (title), Date (date),
-# Kind (select), Done (checkbox).
+# Aktif kalau dua variabel ini diisi di .env.
+# Default cocok untuk database Tasks Life OS: Name (title), Date (date), Done (checkbox).
+# Isi NOTION_KIND_COL=Kind di .env hanya kalau database punya kolom select Kind.
 NOTION_TOKEN = os.environ.get("NOTION_TOKEN", "").strip()
 NOTION_SOURCE = os.environ.get("NOTION_DATA_SOURCE_ID", "").strip()
+NOTION_TITLE_COL = os.environ.get("NOTION_TITLE_COL", "Name").strip() or "Name"
+NOTION_DATE_COL = os.environ.get("NOTION_DATE_COL", "Date").strip() or "Date"
+NOTION_DONE_COL = os.environ.get("NOTION_DONE_COL", "Done").strip() or "Done"
+NOTION_KIND_COL = os.environ.get("NOTION_KIND_COL", "").strip()
 USE_NOTION = bool(NOTION_TOKEN and NOTION_SOURCE)
 CACHE_SEC = 60
 _cache = {"at": None, "events": []}
+_EXAM_WORDS = ("exam", "ujian", "uts", "uas", "kuis", "quiz")
 
 
 def _notion(method, path, body):
@@ -29,27 +35,39 @@ def _notion(method, path, body):
     return r.json()
 
 
+def _infer_kind(title):
+    low = title.lower()
+    return "exam" if any(w in low for w in _EXAM_WORDS) else "task"
+
+
 def _to_event(page):
-    p = page["properties"]
-    return {"id": page["id"],
-            "date": p["Date"]["date"]["start"][:10],
-            "title": "".join(t["plain_text"] for t in p["Name"]["title"]) or "(tanpa judul)",
-            "kind": (p["Kind"]["select"] or {}).get("name", "task"),
-            "done": False}
+    p = page.get("properties") or {}
+    date_obj = (p.get(NOTION_DATE_COL) or {}).get("date") or {}
+    start = date_obj.get("start") or ""
+    if len(start) < 10:
+        return None
+    title_parts = (p.get(NOTION_TITLE_COL) or {}).get("title") or []
+    title = "".join(t.get("plain_text", "") for t in title_parts).strip() or "(tanpa judul)"
+    kind_col = NOTION_KIND_COL or ("Kind" if "Kind" in p else "")
+    kind = (((p.get(kind_col) or {}).get("select") or {}).get("name") if kind_col else None) or _infer_kind(title)
+    return {"id": page["id"], "date": start[:10], "title": title, "kind": kind, "done": False}
 
 
 def _notion_load():
     if _cache["at"] is not None and time.monotonic() - _cache["at"] < CACHE_SEC:
         return _cache["events"]
     body = {"page_size": 100,
-            "filter": {"and": [{"property": "Done", "checkbox": {"equals": False}},
-                               {"property": "Date", "date": {"is_not_empty": True}}]},
-            "sorts": [{"property": "Date", "direction": "ascending"}]}
+            "filter": {"and": [{"property": NOTION_DONE_COL, "checkbox": {"equals": False}},
+                               {"property": NOTION_DATE_COL, "date": {"is_not_empty": True}}]},
+            "sorts": [{"property": NOTION_DATE_COL, "direction": "ascending"}]}
     try:
         events = []
         while True:
             data = _notion("POST", f"data_sources/{NOTION_SOURCE}/query", body)
-            events += [_to_event(p) for p in data["results"]]
+            for page in data.get("results", []):
+                ev = _to_event(page)
+                if ev:
+                    events.append(ev)
             if not data.get("has_more"):
                 break
             body["start_cursor"] = data["next_cursor"]
@@ -75,11 +93,17 @@ def save_events(events):
 def add_event(date_str, title, kind="task"):
     d = datetime.strptime(date_str, "%Y-%m-%d").date() 
     if USE_NOTION:
+        props = {
+            NOTION_TITLE_COL: {"title": [{"text": {"content": title}}]},
+            NOTION_DATE_COL: {"date": {"start": d.isoformat()}},
+            NOTION_DONE_COL: {"checkbox": False},
+        }
+        if NOTION_KIND_COL:
+            props[NOTION_KIND_COL] = {"select": {"name": kind}}
         _notion("POST", "pages", {
             "parent": {"type": "data_source_id", "data_source_id": NOTION_SOURCE},
-            "properties": {"Name": {"title": [{"text": {"content": title}}]},
-                           "Date": {"date": {"start": d.isoformat()}},
-                           "Kind": {"select": {"name": kind}}}})
+            "properties": props,
+        })
         _cache["at"] = None
         return
     events = load_events()
@@ -92,7 +116,7 @@ def mark_done(i):
         raise IndexError("event index cannot be negative")
     events = load_events()
     if USE_NOTION:
-        _notion("PATCH", f"pages/{events[i]['id']}", {"properties": {"Done": {"checkbox": True}}})
+        _notion("PATCH", f"pages/{events[i]['id']}", {"properties": {NOTION_DONE_COL: {"checkbox": True}}})
         _cache["at"] = None
         return
     events[i]["done"] = True

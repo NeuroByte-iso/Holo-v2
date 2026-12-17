@@ -9,7 +9,7 @@ from unittest.mock import patch
 import numpy as np
 from fastapi.testclient import TestClient
 
-from holo import brain, brain_server, discord_bot, live_chat
+from holo import brain, brain_server, discord_bot, live_chat, osu, schedule
 
 
 class BrainTests(unittest.TestCase):
@@ -71,10 +71,46 @@ class BrainTests(unittest.TestCase):
         self.assertIn("livestream chat", sys_prompt)
         self.assertIn("Never share anything", sys_prompt)
 
+    def test_osu_idle_hides_private_memory_and_schedule(self):
+        mem = brain.get_mem("owner")
+        mem["profile"] = "RAHASIA_PROFIL"
+        mem["summary"] = "RAHASIA_RINGKASAN"
+        seen_msgs = []
+
+        def fake_stream(msgs):
+            seen_msgs.extend(msgs)
+            yield "[excited] Semangat!"
+
+        with patch.object(brain, "format_for_prompt", return_value="- UTS Rahasia"), \
+             patch.object(brain, "chat_stream", side_effect=fake_stream):
+            reply = brain.generate_idle(kind="osu", text="The user started playing map X.")
+
+        self.assertEqual(reply, "Semangat!")
+        sys_prompt = seen_msgs[0]["content"]
+        self.assertNotIn("RAHASIA_PROFIL", sys_prompt)
+        self.assertNotIn("RAHASIA_RINGKASAN", sys_prompt)
+        self.assertNotIn("UTS Rahasia", sys_prompt)
+
+    def test_game_context_injected_in_generate_reply(self):
+        seen_msgs = []
+
+        def fake_stream(msgs):
+            seen_msgs.extend(msgs)
+            yield "[happy] Keren mapnya!"
+
+        with patch.object(brain, "chat_stream", side_effect=fake_stream), \
+             patch.object(brain.longmem, "search", return_value=[]), \
+             patch.object(brain.longmem, "save_async"):
+            reply = brain.generate_reply("susah ga?", user_id="owner", game_context="Playing osu!: Freedom Dive")
+
+        self.assertEqual(reply, "Keren mapnya!")
+        self.assertIn("Freedom Dive", seen_msgs[0]["content"])
+
 
 class BrainServerTests(unittest.TestCase):
     def setUp(self):
         self.client = TestClient(brain_server.app)
+        brain_server._set_state(status="idle", text="", speaker="", emotion="neutral")
 
     def test_health_state_and_overlay(self):
         r = self.client.get("/health")
@@ -95,11 +131,128 @@ class BrainServerTests(unittest.TestCase):
             r1 = self.client.post("/idle")
             self.assertEqual(r1.status_code, 200)
             self.assertEqual(r1.json()["reply"], "lagi main nih")
-            idle_mock.assert_called_with(kind="idle", images=[])
+            self.assertEqual(idle_mock.call_args.kwargs["kind"], "idle")
+            self.assertEqual(idle_mock.call_args.kwargs["images"], [])
+            # idle pribadi tidak boleh bocor ke overlay
+            self.assertEqual(self.client.get("/state").json()["text"], "")
 
             r2 = self.client.post("/idle", json={"kind": "watch", "images": ["abc"]})
             self.assertEqual(r2.status_code, 200)
-            idle_mock.assert_called_with(kind="watch", images=["abc"])
+            self.assertEqual(idle_mock.call_args.kwargs["kind"], "watch")
+            self.assertEqual(idle_mock.call_args.kwargs["images"], ["abc"])
+            self.assertEqual(self.client.get("/state").json()["text"], "lagi main nih")
+
+    def test_private_chat_does_not_update_overlay(self):
+        with patch.object(brain, "generate_reply", return_value="rahasia dm"):
+            r = self.client.post("/chat", json={"text": "halo", "show_overlay": False})
+            self.assertEqual(r.status_code, 200)
+            self.assertEqual(r.json()["reply"], "rahasia dm")
+            self.assertEqual(self.client.get("/state").json()["text"], "")
+
+            r2 = self.client.post("/chat", json={"text": "halo stream", "show_overlay": True})
+            self.assertEqual(r2.status_code, 200)
+            self.assertEqual(self.client.get("/state").json()["text"], "rahasia dm")
+
+
+class ScheduleNotionTests(unittest.TestCase):
+    def setUp(self):
+        self._orig_use = schedule.USE_NOTION
+        self._orig_src = schedule.NOTION_SOURCE
+        self._orig_kind = schedule.NOTION_KIND_COL
+        self._orig_cache = dict(schedule._cache)
+        schedule.USE_NOTION = True
+        schedule.NOTION_SOURCE = "ds-123"
+        schedule.NOTION_KIND_COL = ""
+        schedule._cache = {"at": None, "events": []}
+
+    def tearDown(self):
+        schedule.USE_NOTION = self._orig_use
+        schedule.NOTION_SOURCE = self._orig_src
+        schedule.NOTION_KIND_COL = self._orig_kind
+        schedule._cache = self._orig_cache
+
+    def test_tasks_schema_without_kind_column(self):
+        calls = []
+
+        def fake_notion(method, path, body):
+            calls.append((method, path, body))
+            if path.endswith("/query"):
+                return {
+                    "has_more": False,
+                    "results": [{
+                        "id": "page-1",
+                        "properties": {
+                            "Name": {"title": [{"plain_text": "Ujian Kalkulus"}]},
+                            "Date": {"date": {"start": "2026-12-20"}},
+                            "Done": {"checkbox": False},
+                        },
+                    }],
+                }
+            return {"id": "page-new"}
+
+        with patch.object(schedule, "_notion", side_effect=fake_notion):
+            schedule.add_event("2026-12-20", "Ujian Kalkulus", "exam")
+            evs = schedule.load_events()
+            schedule.mark_done(0)
+
+        post_props = calls[0][2]["properties"]
+        self.assertIn("Name", post_props)
+        self.assertIn("Date", post_props)
+        self.assertIn("Done", post_props)
+        self.assertNotIn("Kind", post_props)
+        self.assertEqual(evs[0]["title"], "Ujian Kalkulus")
+        self.assertEqual(evs[0]["kind"], "exam")
+        self.assertEqual(calls[2][0], "PATCH")
+
+
+class OsuWatcherTests(unittest.TestCase):
+    def test_osu_events_and_live_context(self):
+        events = []
+        w = osu.OsuWatcher(lambda k, t: events.append((k, t)))
+        w._last = -999.0
+
+        def frame(state, combo=0, hits300=0, miss=0, hp=200, mods="HDHR", acc=99.2, rank="S"):
+            return {
+                "state": {"name": state},
+                "beatmap": {
+                    "artist": "xi",
+                    "title": "Blue Zenith",
+                    "version": "FOUR DIMENSIONS",
+                    "stats": {"stars": {"live": 7.25}},
+                },
+                "play": {
+                    "combo": {"current": combo, "max": max(combo, 210)},
+                    "accuracy": acc,
+                    "hits": {"300": hits300, "100": 0, "50": 0, "0": miss},
+                    "hp": {"normal": hp},
+                    "mods": {"name": mods},
+                    "rank": {"current": rank},
+                    "pp": {"current": 420},
+                },
+            }
+
+        w._handle(frame("play", combo=0, hp=200))
+        self.assertEqual(events[-1][0], "start")
+        self.assertIn("+HDHR", events[-1][1])
+
+        w._last = -999.0
+        w._handle(frame("play", combo=105, hits300=80, hp=180))
+        self.assertEqual(events[-1][0], "milestone")
+
+        w._last = -999.0
+        w._handle(frame("play", combo=110, hits300=85, hp=25))
+        self.assertEqual(events[-1][0], "low_hp")
+
+        w._last = -999.0
+        w._handle(frame("play", combo=0, hits300=85, miss=1, hp=80))
+        self.assertEqual(events[-1][0], "combo_break")
+        self.assertIn("110 combo", events[-1][1])
+        self.assertIn("Playing osu!", w.context())
+
+        w._handle(frame("resultScreen", combo=0, hits300=500, miss=1, rank="S"))
+        self.assertEqual(events[-1][0], "result")
+        self.assertIn("1-miss choke", events[-1][1])
+        self.assertIn("result screen", w.context())
 
 
 class LiveChatTests(unittest.TestCase):

@@ -46,6 +46,8 @@ class ChatIn(BaseModel):
     user_id: str = "owner"
     user_name: str = ""
     images: list[str] = []      # base64; cuma dipakai kalau user_id == "owner"
+    show_overlay: bool = False  # True hanya untuk chat stream/VC/live agar privasi DM/jadwal nggak bocor
+    game_context: str = ""      # status live game (mis. osu! dari tosu)
 
 
 class IdleIn(BaseModel):
@@ -66,21 +68,24 @@ class IngestIn(BaseModel):
     name: str = ""
 
 
-def run_turn(text, speak, on_piece=None, user_id="owner", user_name="", images=None, cancel_event=None):
+def run_turn(text, speak, on_piece=None, user_id="owner", user_name="", images=None,
+             cancel_event=None, show_overlay=False, game_context=""):
     with turn_lock:
-        _set_state(status="thinking", speaker=user_name or user_id, emotion="neutral")
+        if show_overlay:
+            _set_state(status="thinking", speaker=user_name or user_id, emotion="neutral")
         try:
             reply = brain.generate_reply(
                 text, on_piece=on_piece, speak_out=speak,
                 user_id=user_id, user_name=user_name, images=images,
                 cancel_event=cancel_event,
-                on_emotion=lambda e: _set_state(emotion=e),
+                game_context=game_context,
+                on_emotion=(lambda e: _set_state(emotion=e)) if show_overlay else None,
             )
-            if reply:
+            if reply and show_overlay and brain.get_mode(user_id) != "study":
                 _set_state(text=reply)
             return reply
         finally:
-            if not speak:
+            if not speak and show_overlay:
                 _set_state(status="idle")
 
 
@@ -226,8 +231,10 @@ def chat(body: ChatIn):
         if cmd is not None:
             return {"reply": cmd}
     images = body.images if body.user_id == "owner" else None
+    game_ctx = body.game_context.strip()[:400] if body.user_id == "owner" else ""
     return {"reply": run_turn(text, body.speak, user_id=body.user_id,
-                              user_name=body.user_name, images=images)}
+                              user_name=body.user_name, images=images,
+                              show_overlay=body.show_overlay, game_context=game_ctx)}
 
 
 @app.post("/chat_stream")
@@ -249,6 +256,7 @@ def chat_stream(body: ChatIn):
             return StreamingResponse(one(), media_type="text/plain; charset=utf-8")
 
     images = body.images if body.user_id == "owner" else None
+    game_ctx = body.game_context.strip()[:400] if body.user_id == "owner" else ""
     q = queue.Queue()
     DONE = object()
     cancel_event = threading.Event()
@@ -257,7 +265,8 @@ def chat_stream(body: ChatIn):
         try:
             run_turn(text, body.speak, on_piece=q.put,
                      user_id=body.user_id, user_name=body.user_name, images=images,
-                     cancel_event=cancel_event)
+                     cancel_event=cancel_event, show_overlay=body.show_overlay,
+                     game_context=game_ctx)
         except Exception as e:
             if not cancel_event.is_set():
                 q.put(f"\n[error: {e}]")
@@ -292,14 +301,19 @@ def idle(body: IdleIn = Body(default_factory=IdleIn)):
         images = body.images
         if kind == "watch" and not images:
             images = [tools.grab_screen()]
-        _set_state(status="thinking", speaker="owner", emotion="neutral")
-        reply = brain.generate_idle(kind=kind, images=images, text=event_text,
-                                    on_emotion=lambda e: _set_state(emotion=e))
-        if reply:
+        show_overlay = kind in ("watch", "osu")
+        if show_overlay:
+            _set_state(status="thinking", speaker="owner", emotion="neutral")
+        reply = brain.generate_idle(
+            kind=kind, images=images, text=event_text,
+            on_emotion=(lambda e: _set_state(emotion=e)) if show_overlay else None,
+        )
+        if reply and show_overlay:
             _set_state(text=reply)
         return {"reply": reply}
     finally:
-        _set_state(status="idle")
+        if kind in ("watch", "osu"):
+            _set_state(status="idle")
         turn_lock.release()
 
 

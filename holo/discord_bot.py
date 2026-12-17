@@ -229,11 +229,24 @@ def barge_in_detected():
     return False
 
 
+def _friends_in_vc(vc):
+    if not vc or not getattr(vc, "channel", None):
+        return False
+    return any(not m.bot and m.id != OWNER_ID for m in vc.channel.members)
+
+
+def _osu_game_context():
+    if osu_watcher and osu_enabled:
+        return osu_watcher.context()
+    return ""
+
+
 # ---------------- BRAIN ----------------
-def ask_brain(text, user_id="owner", user_name="", images=None):
+def ask_brain(text, user_id="owner", user_name="", images=None, show_overlay=False, game_context=""):
     r = requests.post(BRAIN_URL, json={"text": text, "source": "discord", "speak": False,
                                        "user_id": user_id, "user_name": user_name,
-                                       "images": images or []}, timeout=600)
+                                       "images": images or [], "show_overlay": show_overlay,
+                                       "game_context": game_context}, timeout=600)
     r.raise_for_status()
     return r.json()["reply"]
 
@@ -367,25 +380,28 @@ async def speak_in_vc(vc, text):
                     pass
 
 
-async def speak_reply(vc, text):
+async def speak_reply(vc, text, show_overlay=False):
     mic.state = "speaking"
-    await push_state(status="speaking", text=text)
+    if show_overlay:
+        await push_state(status="speaking", text=text)
     async with speak_lock:
         try:
             await speak_in_vc(vc, text)
         finally:
-            await push_state(status="idle")
+            if show_overlay:
+                await push_state(status="idle")
 
 
-async def speak_only(vc, text):
+async def speak_only(vc, text, show_overlay=False):
     """Buat balasan dari chat teks: ngomong di VC, bisa diinterupsi juga."""
     try:
-        await speak_reply(vc, text)
+        await speak_reply(vc, text, show_overlay=show_overlay)
     finally:
         finish_turn()
 
 
-async def stream_and_speak(vc, text_channel, text, user_id="owner", user_name="", images=None, prefix=""):
+async def stream_and_speak(vc, text_channel, text, user_id="owner", user_name="", images=None,
+                           prefix="", show_overlay=False, game_context=""):
     """Streaming dari /chat_stream: langsung sintesis & putar kalimat pertama sambil LLM masih ngetik."""
     loop = asyncio.get_running_loop()
     sentence_q = asyncio.Queue()
@@ -402,7 +418,8 @@ async def stream_and_speak(vc, text_channel, text, user_id="owner", user_name=""
             with requests.post(
                 STREAM_URL,
                 json={"text": text, "source": "discord", "speak": False,
-                      "user_id": user_id, "user_name": user_name, "images": images or []},
+                      "user_id": user_id, "user_name": user_name, "images": images or [],
+                      "show_overlay": show_overlay, "game_context": game_context},
                 stream=True,
                 timeout=600,
             ) as r:
@@ -466,7 +483,8 @@ async def stream_and_speak(vc, text_channel, text, user_id="owner", user_name=""
         reply = reply_box["text"]
         if not reply:
             return
-        await push_state(text=reply)
+        if show_overlay:
+            await push_state(text=reply)
         msg = f"{prefix}{reply}" if prefix else reply
         if text_channel is not None:
             for part in split_message(msg):
@@ -480,7 +498,8 @@ async def stream_and_speak(vc, text_channel, text, user_id="owner", user_name=""
         async with speak_lock:
             prod_task = asyncio.create_task(tts_producer())
             mic.state = "speaking"
-            await push_state(status="speaking")
+            if show_overlay:
+                await push_state(status="speaking")
             while True:
                 path = await audio_q.get()
                 if path == "DONE":
@@ -511,7 +530,8 @@ async def stream_and_speak(vc, text_channel, text, user_id="owner", user_name=""
                     os.remove(leftover)
                 except OSError:
                     pass
-        await push_state(status="idle")
+        if show_overlay:
+            await push_state(status="idle")
 
 
 # ---------------- ALUR SUARA ----------------
@@ -532,12 +552,17 @@ async def handle_utterance(vc, text_channel, uid, display_name, audio):
             if timer_reply:
                 await text_channel.send(timer_reply)
                 if vc.is_connected():
-                    await speak_reply(vc, timer_reply)
+                    await speak_reply(vc, timer_reply, show_overlay=False)
                 return
-            await stream_and_speak(vc, text_channel, text, user_id="owner")
+            await stream_and_speak(
+                vc, text_channel, text, user_id="owner",
+                show_overlay=not _friends_in_vc(vc),
+                game_context=_osu_game_context(),
+            )
         else:
             await text_channel.send(f"{display_name} said: {text}")
-            await stream_and_speak(vc, text_channel, text, user_id=str(uid), user_name=display_name)
+            await stream_and_speak(vc, text_channel, text, user_id=str(uid), user_name=display_name,
+                                   show_overlay=False)
     except Exception as e:
         print(f"[voice turn error: {e}]")
         try:
@@ -653,9 +678,9 @@ def _load_opus():
             continue
 
 
-async def _send_proactive(reply, target_channel=None):
+async def _send_proactive(reply, target_channel=None, dm_only=False, show_overlay=False):
     global turn_task
-    ch = target_channel or active_channel
+    ch = None if dm_only else (target_channel or active_channel)
     if ch is not None:
         for part in split_message(reply):
             if part.strip():
@@ -668,8 +693,8 @@ async def _send_proactive(reply, target_channel=None):
 
     vc = next((g.voice_client for g in client.guilds
                if g.voice_client and g.voice_client.is_connected()), None)
-    if vc and not (turn_task and not turn_task.done()):
-        turn_task = asyncio.create_task(speak_only(vc, reply))
+    if vc and not (dm_only and _friends_in_vc(vc)) and not (turn_task and not turn_task.done()):
+        turn_task = asyncio.create_task(speak_only(vc, reply, show_overlay=show_overlay))
 
 
 async def reminder_loop():
@@ -685,12 +710,12 @@ async def reminder_loop():
                 await asyncio.to_thread(mark_reminded, [i[2] for i in items])
                 print(f"[reminder] {text}")
 
-                # kalau lagi di VC dan Holo nggak lagi ngomong, ingetin lewat suara juga
+                # kalau lagi di VC sendirian dan Holo nggak lagi ngomong, ingetin lewat suara juga
                 if turn_task is None or turn_task.done():
                     for g in client.guilds:
                         vc = g.voice_client
-                        if vc and vc.is_connected():
-                            turn_task = asyncio.create_task(speak_only(vc, text))
+                        if vc and vc.is_connected() and not _friends_in_vc(vc):
+                            turn_task = asyncio.create_task(speak_only(vc, text, show_overlay=False))
                             break
         except Exception as e:
             print(f"[reminder error: {e}]")
@@ -738,10 +763,10 @@ async def timer_loop():
                 await user.send(f"<@{OWNER_ID}> {text}")
                 vc = next((g.voice_client for g in client.guilds
                            if g.voice_client and g.voice_client.is_connected()), None)
-                if vc:
+                if vc and not _friends_in_vc(vc):
                     if turn_task and not turn_task.done():
                         await asyncio.wait([turn_task])      # tunggu Holo selesai ngomong
-                    turn_task = asyncio.create_task(speak_only(vc, text))
+                    turn_task = asyncio.create_task(speak_only(vc, text, show_overlay=False))
         except Exception as e:
             print(f"[timer error: {e}]")
 
@@ -770,10 +795,7 @@ async def idle_loop():
             reply = await asyncio.to_thread(ask_idle, "idle")
             if not reply or last_activity != started:       # owner keburu ngomong: batal
                 continue
-            vc = next((g.voice_client for g in client.guilds
-                       if g.voice_client and g.voice_client.is_connected()), None)
-            target = active_channel if vc else None
-            await _send_proactive(reply, target_channel=target)
+            await _send_proactive(reply, dm_only=True, show_overlay=False)
         except Exception as e:
             print(f"[idle error: {e}]")
 
@@ -793,7 +815,7 @@ async def watch_loop():
             img = await asyncio.to_thread(grab_screen)
             reply = await asyncio.to_thread(ask_idle, "watch", [img])
             if reply:
-                await _send_proactive(reply)
+                await _send_proactive(reply, show_overlay=True)
         except Exception as e:
             print(f"[watch error: {e}]")
 
@@ -804,7 +826,7 @@ async def _osu_say(reply):
                if g.voice_client and g.voice_client.is_connected()), None)
     if vc:
         if not (turn_task and not turn_task.done()):
-            turn_task = asyncio.create_task(speak_only(vc, reply))
+            turn_task = asyncio.create_task(speak_only(vc, reply, show_overlay=True))
     elif active_channel is not None:
         await active_channel.send(reply)
 
@@ -858,7 +880,7 @@ async def twitch_loop():
             if vc:
                 turn_task = asyncio.create_task(
                     stream_and_speak(vc, active_channel, msg, user_id="twitch_chat",
-                                     user_name=chatter, prefix=prefix)
+                                     user_name=chatter, prefix=prefix, show_overlay=True)
                 )
             elif active_channel is not None:
                 reply = await asyncio.to_thread(ask_brain, msg, "twitch_chat", chatter)
@@ -883,10 +905,21 @@ async def _is_reply_to_bot(message):
         return False
 
 
+def _ensure_osu_started():
+    global osu_watcher, osu_task
+    if osu_watcher is None:
+        loop = asyncio.get_running_loop()
+        osu_watcher = OsuWatcher(
+            lambda kind, text: loop.call_soon_threadsafe(
+                osu_q.put_nowait, (time.monotonic(), kind, text)))
+        osu_watcher.start()
+    if osu_task is None or osu_task.done():
+        osu_task = asyncio.create_task(osu_loop())
+
+
 @client.event
 async def on_ready():
     global reminder_task, timer_task, idle_task, watch_task, twitch_task, twitch_reader
-    global osu_watcher, osu_task
     _load_opus()
     try:
         await tree.sync()
@@ -908,13 +941,8 @@ async def on_ready():
             twitch_reader.start()
         if twitch_task is None or twitch_task.done():
             twitch_task = asyncio.create_task(twitch_loop())
-    if OSU_ON and osu_watcher is None:
-        loop = asyncio.get_running_loop()
-        osu_watcher = OsuWatcher(
-            lambda kind, text: loop.call_soon_threadsafe(
-                osu_q.put_nowait, (time.monotonic(), kind, text)))
-        osu_watcher.start()
-        osu_task = asyncio.create_task(osu_loop())
+    if OSU_ON:
+        _ensure_osu_started()
         print("[osu] komentator nyala, nunggu tosu...")
 
 
@@ -990,7 +1018,7 @@ async def on_message(message):
                 await message.channel.send(f"(gagal lihat layar: {e})")
                 return
             if reply:
-                await _send_proactive(reply, target_channel=message.channel)
+                await _send_proactive(reply, target_channel=message.channel, show_overlay=True)
             else:
                 await message.channel.send("(lagi mode study atau nggak ada komentar.)")
             return
@@ -1010,14 +1038,59 @@ async def on_message(message):
         await message.channel.send("contoh: `!watch` (sekali), `!watch on 2`, `!watch off`")
         return
 
-    if low in ("!osu on", "!osu off"):
-        osu_enabled = low.endswith("on")
-        await message.channel.send("komentar osu! " + ("nyala." if osu_enabled else "mati."))
+    if low == "!osu" or low.startswith("!osu "):
+        parts = low.split()
+        if len(parts) == 1:
+            ctx = osu_watcher.context() if osu_watcher else ""
+            try:
+                async with message.channel.typing():
+                    if ctx:
+                        reply = await asyncio.to_thread(ask_idle, "osu", None, ctx)
+                    else:
+                        img = await asyncio.to_thread(grab_screen)
+                        reply = await asyncio.to_thread(ask_idle, "watch", [img])
+            except Exception as e:
+                await message.channel.send(f"(gagal lihat osu: {e})")
+                return
+            if reply:
+                await _send_proactive(reply, target_channel=message.channel, show_overlay=True)
+            else:
+                await message.channel.send("(lagi mode study atau nggak ada komentar.)")
+            return
+        if parts[1] == "on":
+            osu_enabled = True
+            _ensure_osu_started()
+            await message.channel.send("komentar osu! nyala.")
+            return
+        if parts[1] == "off":
+            osu_enabled = False
+            await message.channel.send("komentar osu! mati.")
+            return
+        if parts[1] == "status":
+            st = osu_watcher.status_text() if osu_watcher else "komentator osu! belum dinyalain (!osu on)."
+            await message.channel.send(st)
+            return
+        await message.channel.send("contoh: `!osu`, `!osu on`, `!osu off`, `!osu status`")
         return
+
+    PRIVATE_CMDS = ("!add", "!list", "!done", "!docs", "!deldoc", "!timers", "!cancel")
+    is_private_cmd = any(low == c or low.startswith(c + " ") for c in PRIVATE_CMDS)
+    in_server = message.guild is not None
+
+    async def _send_owner_reply(content, force_dm=False):
+        dest = message.author if (force_dm and in_server) else message.channel
+        for part in split_message(content):
+            if part.strip():
+                await dest.send(part)
+        if force_dm and in_server:
+            try:
+                await message.add_reaction("🔒")
+            except Exception:
+                pass
 
     timer_reply = timer.handle(text) if not images else None
     if timer_reply:
-        await message.channel.send(timer_reply)
+        await _send_owner_reply(timer_reply, force_dm=is_private_cmd)
         return
 
     if text.startswith("!"):
@@ -1025,19 +1098,27 @@ async def on_message(message):
 
     vc = message.guild.voice_client if message.guild else None
     if vc and vc.is_connected() and not text.startswith("/") and not (turn_task and not turn_task.done()):
-        turn_task = asyncio.create_task(stream_and_speak(vc, message.channel, text, images=images))
+        turn_task = asyncio.create_task(
+            stream_and_speak(vc, message.channel, text, images=images,
+                             show_overlay=not _friends_in_vc(vc),
+                             game_context=_osu_game_context())
+        )
         return
 
     try:
         async with message.channel.typing():
-            reply = await asyncio.to_thread(ask_brain, text, images=images)
+            reply = await asyncio.to_thread(
+                ask_brain, text, images=images,
+                show_overlay=(in_server and not text.startswith("/")),
+                game_context=_osu_game_context(),
+            )
     except Exception as e:
         await message.channel.send(f"(otaknya lagi nggak nyambung: {e})")
         return
 
-    for part in split_message(reply):
-        if part.strip():
-            await message.channel.send(part)
+    sched_reply = reply.startswith(("Tambah ke jadwal?", "sip, ditambah:", "oke, nggak jadi ditambah.",
+                                    "gagal nyimpen jadwalnya"))
+    await _send_owner_reply(reply, force_dm=(is_private_cmd or sched_reply))
 
 
 def main():
