@@ -2,6 +2,7 @@ import os
 import queue
 import threading
 import time
+import asyncio
 
 from fastapi import Body, FastAPI, HTTPException
 from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
@@ -259,10 +260,10 @@ def chat_stream(body: ChatIn):
 
     threading.Thread(target=worker, daemon=True).start()
 
-    def gen():
+    async def gen():
         try:
             while True:
-                item = q.get()
+                item = await asyncio.to_thread(q.get)
                 if item is DONE:
                     break
                 yield item
