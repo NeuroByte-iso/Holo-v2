@@ -220,6 +220,9 @@ def chat(body: ChatIn):
         return {"reply": ""}
     if body.user_id == "owner":                     # command jadwal & tools cuma buat lo
         cmd = brain.handle_command(text)
+        if cmd is None and not body.images:
+            with turn_lock:
+                cmd = brain.handle_schedule(text)
         if cmd is not None:
             return {"reply": cmd}
     images = body.images if body.user_id == "owner" else None
@@ -237,6 +240,9 @@ def chat_stream(body: ChatIn):
 
     if body.user_id == "owner":
         cmd = brain.handle_command(text)
+        if cmd is None and not body.images:
+            with turn_lock:
+                cmd = brain.handle_schedule(text)
         if cmd is not None:
             def one():
                 yield cmd

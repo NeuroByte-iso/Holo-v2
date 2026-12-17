@@ -1,5 +1,8 @@
 import json
 import os
+import time
+
+import requests
 
 from datetime import datetime, date, timedelta
 
@@ -8,7 +11,58 @@ from holo.config import data_path
 SCHEDULE_FILE = data_path("schedule.json")
 
 
+# ---------------- NOTION (opsional) ----------------
+# Aktif kalau dua variabel ini diisi di .env. Kolom database: Name (title), Date (date),
+# Kind (select), Done (checkbox).
+NOTION_TOKEN = os.environ.get("NOTION_TOKEN", "").strip()
+NOTION_SOURCE = os.environ.get("NOTION_DATA_SOURCE_ID", "").strip()
+USE_NOTION = bool(NOTION_TOKEN and NOTION_SOURCE)
+CACHE_SEC = 60
+_cache = {"at": None, "events": []}
+
+
+def _notion(method, path, body):
+    r = requests.request(method, f"https://api.notion.com/v1/{path}", json=body, timeout=10,
+                         headers={"Authorization": f"Bearer {NOTION_TOKEN}",
+                                  "Notion-Version": "2025-09-03"})
+    r.raise_for_status()
+    return r.json()
+
+
+def _to_event(page):
+    p = page["properties"]
+    return {"id": page["id"],
+            "date": p["Date"]["date"]["start"][:10],
+            "title": "".join(t["plain_text"] for t in p["Name"]["title"]) or "(tanpa judul)",
+            "kind": (p["Kind"]["select"] or {}).get("name", "task"),
+            "done": False}
+
+
+def _notion_load():
+    if _cache["at"] is not None and time.monotonic() - _cache["at"] < CACHE_SEC:
+        return _cache["events"]
+    body = {"page_size": 100,
+            "filter": {"and": [{"property": "Done", "checkbox": {"equals": False}},
+                               {"property": "Date", "date": {"is_not_empty": True}}]},
+            "sorts": [{"property": "Date", "direction": "ascending"}]}
+    try:
+        events = []
+        while True:
+            data = _notion("POST", f"data_sources/{NOTION_SOURCE}/query", body)
+            events += [_to_event(p) for p in data["results"]]
+            if not data.get("has_more"):
+                break
+            body["start_cursor"] = data["next_cursor"]
+        _cache["events"] = events
+    except Exception as e:                      # Notion mati: chat tetap jalan, pakai data terakhir
+        print(f"[notion error: {e}]")
+    _cache["at"] = time.monotonic()
+    return _cache["events"]
+
+
 def load_events():
+    if USE_NOTION:
+        return _notion_load()
     if os.path.exists(SCHEDULE_FILE):
         with open(SCHEDULE_FILE, "r", encoding="utf-8") as f:
             return json.load(f)
@@ -20,6 +74,14 @@ def save_events(events):
 
 def add_event(date_str, title, kind="task"):
     d = datetime.strptime(date_str, "%Y-%m-%d").date() 
+    if USE_NOTION:
+        _notion("POST", "pages", {
+            "parent": {"type": "data_source_id", "data_source_id": NOTION_SOURCE},
+            "properties": {"Name": {"title": [{"text": {"content": title}}]},
+                           "Date": {"date": {"start": d.isoformat()}},
+                           "Kind": {"select": {"name": kind}}}})
+        _cache["at"] = None
+        return
     events = load_events()
     events.append({"date": d.isoformat(), "title": title, "kind": kind, "done": False})
     events.sort(key=lambda e: e["date"])
@@ -29,6 +91,10 @@ def mark_done(i):
     if i < 0:
         raise IndexError("event index cannot be negative")
     events = load_events()
+    if USE_NOTION:
+        _notion("PATCH", f"pages/{events[i]['id']}", {"properties": {"Done": {"checkbox": True}}})
+        _cache["at"] = None
+        return
     events[i]["done"] = True
     save_events(events)
 

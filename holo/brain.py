@@ -2,6 +2,7 @@ import os
 import json
 import re
 import random
+import time
 import ollama
 from collections import deque
 
@@ -510,6 +511,39 @@ def extract_schedule_item(text):
     except Exception:
         pass
     return None
+
+
+# ---------------- KONFIRMASI JADWAL (Discord & server) ----------------
+YES_WORDS = {"y", "ya", "iya", "yes", "yep", "ok", "oke", "gas"}
+NO_WORDS = {"n", "no", "nggak", "ngga", "gak", "ga", "batal", "jangan"}
+CONFIRM_SEC = 300
+_pending = None          # (item, waktu ditanya)
+
+
+def handle_schedule(text):
+    """Return balasan kalau pesan ini urusan nambah jadwal, selain itu None."""
+    global _pending
+    if _pending:
+        item, asked = _pending
+        _pending = None
+        word = text.lower().strip(".,!? ")
+        if time.monotonic() - asked < CONFIRM_SEC:
+            if word in NO_WORDS:
+                return "oke, nggak jadi ditambah."
+            if word in YES_WORDS:
+                try:
+                    add_event(item["date"], item["title"], item["kind"])
+                except Exception as e:
+                    print(f"[schedule error: {e}]")
+                    return "gagal nyimpen jadwalnya, cek koneksi atau setting Notion ya."
+                return f"sip, ditambah: {item['title']} ({item['date']})."
+    if not looks_like_schedule(text):
+        return None
+    item = extract_schedule_item(text)
+    if not item:
+        return None
+    _pending = (item, time.monotonic())
+    return f"Tambah ke jadwal? {item['title']} ({item['kind']}) {item['date']} (ya/nggak)"
 
 
 # ---------------- WEB SEARCH (keputusan + kata kunci) ----------------
