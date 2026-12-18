@@ -7,7 +7,7 @@ import ollama
 from collections import deque
 
 from holo import longmem, tools
-from holo.config import data_path, env_bool
+from holo.config import data_path, env_bool, read_json, write_json
 from holo.emotion import TagStripper, strip_tags
 from holo.schedule import add_event, mark_done, format_for_prompt, list_text, due_soon
 from datetime import date, datetime
@@ -271,7 +271,9 @@ def chat_once(messages, json_mode=False, temperature=None):
     if json_mode:
         kwargs["format"] = "json"
     if temperature is not None:
-        kwargs["options"] = {"temperature": temperature}
+        kwargs["options"] = {"temperature": temperature, "num_ctx": 8192}
+    else:
+        kwargs["options"] = {"num_ctx": 8192}      # sama dengan _ollama_stream, biar Ollama nggak reload model
     resp = ollama.chat(model=OLLAMA_MODEL, messages=messages, think=False, **kwargs)
     return resp["message"]["content"]
 
@@ -291,18 +293,14 @@ def _mem_path(uid):
 
 
 def load_memory(uid=OWNER_KEY):
-    path = _mem_path(uid)
-    if os.path.exists(path):
-        with open(path, "r", encoding="utf-8") as f:
-            return json.load(f)
-    return {"profile": "", "summary": "", "messages": []}
+    mem = read_json(_mem_path(uid), None)
+    if not isinstance(mem, dict) or not isinstance(mem.get("messages"), list):
+        mem = {"profile": "", "summary": "", "messages": []}
+    return mem
 
 
 def save_memory(memory, uid=OWNER_KEY):
-    path = _mem_path(uid)
-    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(memory, f, ensure_ascii=False, indent=2)
+    write_json(_mem_path(uid), memory)
 
 
 def get_mem(uid):

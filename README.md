@@ -6,13 +6,16 @@
 - **Multi-bahasa otomatis**: Mendeteksi dan membalas sesuai bahasa user (Indonesia, Inggris, Jepang).
 - **LLM Fleksibel**: Mendukung **Ollama** (lokal, gratis) dan **OpenAI** (dengan fallback otomatis ke Ollama).
 - **Memori Jangka Panjang**: Menyimpan dan mengingat percakapan lama memakai SQLite + embedding (`nomic-embed-text`).
-- **Manajemen Jadwal**: Catat tugas/ujian lewat `/add`, `/list`, `/done`, `/help`.
+- **Manajemen Jadwal**: Catat tugas/ujian lewat `/add`, `/list`, `/done`, atau chat biasa (Holo minta konfirmasi dulu). Bisa disimpan lokal atau di **Notion**, plus reminder H-3, H-1, dan hari H.
+- **Mode Belajar & Tools**: Baca file materi (PDF/DOCX/PPTX), foto soal, link web, dan web search.
+- **Timer & Alarm**: `!timer 25 menit belajar`, `!alarm jam 07.00`.
+- **Streaming**: Overlay OBS (`/overlay`), chat Twitch (baca saja), nonton layar (`!watch`), dan komentator osu! via tosu.
 - **Discord Voice Real-time**: Mendengarkan suara via Faster-Whisper (dengan VAD & fitur *barge-in* untuk memotong omongan bot) dan membalas dengan suara via Edge-TTS, VOICEVOX (opsional), serta RVC (opsional).
 
 ## Struktur Folder
 
 ```text
-Holo-share/
+Holo-v2/
 ├── .env.example          # Template konfigurasi (copy -> .env)
 ├── requirements.txt      # Daftar library Python
 ├── README.md             # Ringkasan project

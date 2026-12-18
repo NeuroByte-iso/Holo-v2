@@ -1,5 +1,7 @@
 """Loader .env dan helper konfigurasi terpusat untuk Holo."""
+import json
 import os
+import threading
 
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DATA_DIR = os.path.join(ROOT_DIR, "data")
@@ -49,6 +51,32 @@ def env_int_set(name):
 def data_path(*parts):
     os.makedirs(DATA_DIR, exist_ok=True)
     return os.path.join(DATA_DIR, *parts)
+
+
+def read_json(path, default):
+    """Baca JSON. File belum ada -> default. File rusak -> dipindah ke .bad, balik default (app tetap jalan)."""
+    if not os.path.exists(path):
+        return default
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except (json.JSONDecodeError, UnicodeDecodeError, OSError) as e:
+        bad = path + ".bad"
+        try:
+            os.replace(path, bad)
+        except OSError:
+            pass
+        print(f"[file rusak: {os.path.basename(path)} dipindah ke {os.path.basename(bad)}, mulai dari kosong: {e}]")
+        return default
+
+
+def write_json(path, obj):
+    """Tulis JSON secara atomik: tulis ke file sementara dulu, baru ganti. Crash di tengah nggak merusak file lama."""
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(obj, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, path)
 
 
 load_dotenv()

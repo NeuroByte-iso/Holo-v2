@@ -312,3 +312,19 @@ class DiscordMultiSpeakerTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SafeJsonTests(unittest.TestCase):
+    def test_atomic_write_and_corrupt_recovery(self):
+        import tempfile
+        from holo.config import read_json, write_json
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "x.json")
+            self.assertEqual(read_json(p, []), [])               # belum ada -> default
+            write_json(p, {"a": 1})
+            self.assertEqual(read_json(p, None), {"a": 1})
+            self.assertEqual([f for f in os.listdir(d) if f.endswith(".tmp")], [])
+            with open(p, "w") as f:
+                f.write("{rusak")
+            self.assertEqual(read_json(p, []), [])               # rusak -> default, bukan crash
+            self.assertTrue(os.path.exists(p + ".bad"))

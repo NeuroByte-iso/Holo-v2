@@ -1,10 +1,8 @@
 """Timer & alarm. Disimpan di data/timers.json biar nggak hilang kalau bot di-restart."""
-import json
-import os
 import re
 from datetime import datetime, timedelta
 
-from holo.config import data_path
+from holo.config import data_path, read_json, write_json
 
 TIMER_FILE = data_path("timers.json")
 
@@ -23,15 +21,12 @@ USAGE = "contoh: !timer 25 menit belajar, atau !alarm jam 07.00. lihat: !timers,
 
 
 def _load():
-    if os.path.exists(TIMER_FILE):
-        with open(TIMER_FILE, "r", encoding="utf-8") as f:
-            return json.load(f)
-    return []
+    data = read_json(TIMER_FILE, [])
+    return data if isinstance(data, list) else []
 
 
 def _save(items):
-    with open(TIMER_FILE, "w", encoding="utf-8") as f:
-        json.dump(items, f, ensure_ascii=False, indent=2)
+    write_json(TIMER_FILE, items)
 
 
 def parse_time(text, now=None):

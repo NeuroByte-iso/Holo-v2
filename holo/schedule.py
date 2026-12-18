@@ -1,4 +1,3 @@
-import json
 import os
 import time
 
@@ -6,7 +5,7 @@ import requests
 
 from datetime import datetime, date, timedelta
 
-from holo.config import data_path
+from holo.config import data_path, read_json, write_json
 
 SCHEDULE_FILE = data_path("schedule.json")
 
@@ -81,14 +80,11 @@ def _notion_load():
 def load_events():
     if USE_NOTION:
         return _notion_load()
-    if os.path.exists(SCHEDULE_FILE):
-        with open(SCHEDULE_FILE, "r", encoding="utf-8") as f:
-            return json.load(f)
-    return []
+    data = read_json(SCHEDULE_FILE, [])
+    return data if isinstance(data, list) else []
 
 def save_events(events):
-    with open(SCHEDULE_FILE, "w", encoding="utf-8") as f:
-        json.dump(events, f, ensure_ascii=False, indent=2)
+    write_json(SCHEDULE_FILE, events)
 
 def add_event(date_str, title, kind="task"):
     d = datetime.strptime(date_str, "%Y-%m-%d").date() 
@@ -165,13 +161,8 @@ REMIND_AT = (3, 1, 0)   # diingetin saat H-3, H-1, dan hari H
 
 
 def _load_sent():
-    if os.path.exists(REMIND_FILE):
-        try:
-            with open(REMIND_FILE, "r", encoding="utf-8") as f:
-                return set(json.load(f))
-        except (json.JSONDecodeError, OSError):
-            return set()
-    return set()
+    data = read_json(REMIND_FILE, [])
+    return set(data) if isinstance(data, list) else set()
 
 
 def reminders_to_send():
@@ -190,8 +181,7 @@ def mark_reminded(keys):
     sent = _load_sent() | set(keys)
     cutoff = (date.today() - timedelta(days=7)).isoformat()
     sent = {k for k in sent if k.split("|")[0] >= cutoff}   # buang catatan lama
-    with open(REMIND_FILE, "w", encoding="utf-8") as f:
-        json.dump(sorted(sent), f, ensure_ascii=False, indent=2)
+    write_json(REMIND_FILE, sorted(sent))
 
 
 def reminder_text(items):

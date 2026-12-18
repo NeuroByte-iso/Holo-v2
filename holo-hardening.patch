@@ -1,0 +1,442 @@
+diff --git a/.env.example b/.env.example
+index 6d6b699..ec0f0e3 100644
+--- a/.env.example
++++ b/.env.example
+@@ -42,6 +42,7 @@ REMIND_CHECK_SEC=1800
+ # --- Jadwal di Notion (opsional, kosongkan = pakai data/schedule.json) ---
+ NOTION_TOKEN=
+ NOTION_DATA_SOURCE_ID=
++# Kalau nama kolom beda, isi: NOTION_TITLE_COL, NOTION_DATE_COL, NOTION_DONE_COL
+ # Isi NOTION_KIND_COL=Kind hanya kalau database Notion punya kolom select Kind
+ NOTION_KIND_COL=
+ BARGE_OWNER_ONLY=false
+diff --git a/README.md b/README.md
+index 2406f2c..fb8ebfe 100644
+--- a/README.md
++++ b/README.md
+@@ -6,13 +6,16 @@
+ - **Multi-bahasa otomatis**: Mendeteksi dan membalas sesuai bahasa user (Indonesia, Inggris, Jepang).
+ - **LLM Fleksibel**: Mendukung **Ollama** (lokal, gratis) dan **OpenAI** (dengan fallback otomatis ke Ollama).
+ - **Memori Jangka Panjang**: Menyimpan dan mengingat percakapan lama memakai SQLite + embedding (`nomic-embed-text`).
+-- **Manajemen Jadwal**: Catat tugas/ujian lewat `/add`, `/list`, `/done`, `/help`.
++- **Manajemen Jadwal**: Catat tugas/ujian lewat `/add`, `/list`, `/done`, atau chat biasa (Holo minta konfirmasi dulu). Bisa disimpan lokal atau di **Notion**, plus reminder H-3, H-1, dan hari H.
++- **Mode Belajar & Tools**: Baca file materi (PDF/DOCX/PPTX), foto soal, link web, dan web search.
++- **Timer & Alarm**: `!timer 25 menit belajar`, `!alarm jam 07.00`.
++- **Streaming**: Overlay OBS (`/overlay`), chat Twitch (baca saja), nonton layar (`!watch`), dan komentator osu! via tosu.
+ - **Discord Voice Real-time**: Mendengarkan suara via Faster-Whisper (dengan VAD & fitur *barge-in* untuk memotong omongan bot) dan membalas dengan suara via Edge-TTS, VOICEVOX (opsional), serta RVC (opsional).
+ 
+ ## Struktur Folder
+ 
+ ```text
+-Holo-share/
++Holo-v2/
+ ├── .env.example          # Template konfigurasi (copy -> .env)
+ ├── requirements.txt      # Daftar library Python
+ ├── README.md             # Ringkasan project
+diff --git a/holo/brain.py b/holo/brain.py
+index 1af535e..e83f005 100644
+--- a/holo/brain.py
++++ b/holo/brain.py
+@@ -7,7 +7,7 @@ import ollama
+ from collections import deque
+ 
+ from holo import longmem, tools
+-from holo.config import data_path, env_bool
++from holo.config import data_path, env_bool, read_json, write_json
+ from holo.emotion import TagStripper, strip_tags
+ from holo.schedule import add_event, mark_done, format_for_prompt, list_text, due_soon
+ from datetime import date, datetime
+@@ -271,7 +271,9 @@ def chat_once(messages, json_mode=False, temperature=None):
+     if json_mode:
+         kwargs["format"] = "json"
+     if temperature is not None:
+-        kwargs["options"] = {"temperature": temperature}
++        kwargs["options"] = {"temperature": temperature, "num_ctx": 8192}
++    else:
++        kwargs["options"] = {"num_ctx": 8192}      # sama dengan _ollama_stream, biar Ollama nggak reload model
+     resp = ollama.chat(model=OLLAMA_MODEL, messages=messages, think=False, **kwargs)
+     return resp["message"]["content"]
+ 
+@@ -291,18 +293,14 @@ def _mem_path(uid):
+ 
+ 
+ def load_memory(uid=OWNER_KEY):
+-    path = _mem_path(uid)
+-    if os.path.exists(path):
+-        with open(path, "r", encoding="utf-8") as f:
+-            return json.load(f)
+-    return {"profile": "", "summary": "", "messages": []}
++    mem = read_json(_mem_path(uid), None)
++    if not isinstance(mem, dict) or not isinstance(mem.get("messages"), list):
++        mem = {"profile": "", "summary": "", "messages": []}
++    return mem
+ 
+ 
+ def save_memory(memory, uid=OWNER_KEY):
+-    path = _mem_path(uid)
+-    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+-    with open(path, "w", encoding="utf-8") as f:
+-        json.dump(memory, f, ensure_ascii=False, indent=2)
++    write_json(_mem_path(uid), memory)
+ 
+ 
+ def get_mem(uid):
+diff --git a/holo/config.py b/holo/config.py
+index da61e97..889e550 100644
+--- a/holo/config.py
++++ b/holo/config.py
+@@ -1,5 +1,7 @@
+ """Loader .env dan helper konfigurasi terpusat untuk Holo."""
++import json
+ import os
++import threading
+ 
+ ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ DATA_DIR = os.path.join(ROOT_DIR, "data")
+@@ -51,4 +53,30 @@ def data_path(*parts):
+     return os.path.join(DATA_DIR, *parts)
+ 
+ 
++def read_json(path, default):
++    """Baca JSON. File belum ada -> default. File rusak -> dipindah ke .bad, balik default (app tetap jalan)."""
++    if not os.path.exists(path):
++        return default
++    try:
++        with open(path, "r", encoding="utf-8") as f:
++            return json.load(f)
++    except (json.JSONDecodeError, UnicodeDecodeError, OSError) as e:
++        bad = path + ".bad"
++        try:
++            os.replace(path, bad)
++        except OSError:
++            pass
++        print(f"[file rusak: {os.path.basename(path)} dipindah ke {os.path.basename(bad)}, mulai dari kosong: {e}]")
++        return default
++
++
++def write_json(path, obj):
++    """Tulis JSON secara atomik: tulis ke file sementara dulu, baru ganti. Crash di tengah nggak merusak file lama."""
++    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
++    tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
++    with open(tmp, "w", encoding="utf-8") as f:
++        json.dump(obj, f, ensure_ascii=False, indent=2)
++    os.replace(tmp, path)
++
++
+ load_dotenv()
+diff --git a/holo/schedule.py b/holo/schedule.py
+index 289abda..ce86234 100644
+--- a/holo/schedule.py
++++ b/holo/schedule.py
+@@ -1,4 +1,3 @@
+-import json
+ import os
+ import time
+ 
+@@ -6,7 +5,7 @@ import requests
+ 
+ from datetime import datetime, date, timedelta
+ 
+-from holo.config import data_path
++from holo.config import data_path, read_json, write_json
+ 
+ SCHEDULE_FILE = data_path("schedule.json")
+ 
+@@ -81,14 +80,11 @@ def _notion_load():
+ def load_events():
+     if USE_NOTION:
+         return _notion_load()
+-    if os.path.exists(SCHEDULE_FILE):
+-        with open(SCHEDULE_FILE, "r", encoding="utf-8") as f:
+-            return json.load(f)
+-    return []
++    data = read_json(SCHEDULE_FILE, [])
++    return data if isinstance(data, list) else []
+ 
+ def save_events(events):
+-    with open(SCHEDULE_FILE, "w", encoding="utf-8") as f:
+-        json.dump(events, f, ensure_ascii=False, indent=2)
++    write_json(SCHEDULE_FILE, events)
+ 
+ def add_event(date_str, title, kind="task"):
+     d = datetime.strptime(date_str, "%Y-%m-%d").date() 
+@@ -165,13 +161,8 @@ REMIND_AT = (3, 1, 0)   # diingetin saat H-3, H-1, dan hari H
+ 
+ 
+ def _load_sent():
+-    if os.path.exists(REMIND_FILE):
+-        try:
+-            with open(REMIND_FILE, "r", encoding="utf-8") as f:
+-                return set(json.load(f))
+-        except (json.JSONDecodeError, OSError):
+-            return set()
+-    return set()
++    data = read_json(REMIND_FILE, [])
++    return set(data) if isinstance(data, list) else set()
+ 
+ 
+ def reminders_to_send():
+@@ -190,8 +181,7 @@ def mark_reminded(keys):
+     sent = _load_sent() | set(keys)
+     cutoff = (date.today() - timedelta(days=7)).isoformat()
+     sent = {k for k in sent if k.split("|")[0] >= cutoff}   # buang catatan lama
+-    with open(REMIND_FILE, "w", encoding="utf-8") as f:
+-        json.dump(sorted(sent), f, ensure_ascii=False, indent=2)
++    write_json(REMIND_FILE, sorted(sent))
+ 
+ 
+ def reminder_text(items):
+diff --git a/holo/timer.py b/holo/timer.py
+index 24da0a2..8edfc47 100644
+--- a/holo/timer.py
++++ b/holo/timer.py
+@@ -1,10 +1,8 @@
+ """Timer & alarm. Disimpan di data/timers.json biar nggak hilang kalau bot di-restart."""
+-import json
+-import os
+ import re
+ from datetime import datetime, timedelta
+ 
+-from holo.config import data_path
++from holo.config import data_path, read_json, write_json
+ 
+ TIMER_FILE = data_path("timers.json")
+ 
+@@ -23,15 +21,12 @@ USAGE = "contoh: !timer 25 menit belajar, atau !alarm jam 07.00. lihat: !timers,
+ 
+ 
+ def _load():
+-    if os.path.exists(TIMER_FILE):
+-        with open(TIMER_FILE, "r", encoding="utf-8") as f:
+-            return json.load(f)
+-    return []
++    data = read_json(TIMER_FILE, [])
++    return data if isinstance(data, list) else []
+ 
+ 
+ def _save(items):
+-    with open(TIMER_FILE, "w", encoding="utf-8") as f:
+-        json.dump(items, f, ensure_ascii=False, indent=2)
++    write_json(TIMER_FILE, items)
+ 
+ 
+ def parse_time(text, now=None):
+diff --git a/schedule-notion.patch b/schedule-notion.patch
+deleted file mode 100644
+index fdb141b..0000000
+--- a/schedule-notion.patch
++++ /dev/null
+@@ -1,189 +0,0 @@
+-diff --git a/.env.example b/.env.example
+-index 5e2b6b6..db94dfd 100644
+---- a/.env.example
+-+++ b/.env.example
+-@@ -38,6 +38,10 @@ DOC_MIN_SCORE=0.55
+- IDLE_MINUTES=15
+- WATCH_MINUTES=2
+- REMIND_CHECK_SEC=1800
+-+
+-+# --- Jadwal di Notion (opsional, kosongkan = pakai data/schedule.json) ---
+-+NOTION_TOKEN=
+-+NOTION_DATA_SOURCE_ID=
+- BARGE_OWNER_ONLY=false
+- 
+- # --- Twitch Live Chat (Opsional, read-only) ---
+-diff --git a/holo/brain.py b/holo/brain.py
+-index 7b9a26b..d32c062 100644
+---- a/holo/brain.py
+-+++ b/holo/brain.py
+-@@ -2,6 +2,7 @@ import os
+- import json
+- import re
+- import random
+-+import time
+- import ollama
+- from collections import deque
+- 
+-@@ -512,6 +513,39 @@ def extract_schedule_item(text):
+-     return None
+- 
+- 
+-+# ---------------- KONFIRMASI JADWAL (Discord & server) ----------------
+-+YES_WORDS = {"y", "ya", "iya", "yes", "yep", "ok", "oke", "gas"}
+-+NO_WORDS = {"n", "no", "nggak", "ngga", "gak", "ga", "batal", "jangan"}
+-+CONFIRM_SEC = 300
+-+_pending = None          # (item, waktu ditanya)
+-+
+-+
+-+def handle_schedule(text):
+-+    """Return balasan kalau pesan ini urusan nambah jadwal, selain itu None."""
+-+    global _pending
+-+    if _pending:
+-+        item, asked = _pending
+-+        _pending = None
+-+        word = text.lower().strip(".,!? ")
+-+        if time.monotonic() - asked < CONFIRM_SEC:
+-+            if word in NO_WORDS:
+-+                return "oke, nggak jadi ditambah."
+-+            if word in YES_WORDS:
+-+                try:
+-+                    add_event(item["date"], item["title"], item["kind"])
+-+                except Exception as e:
+-+                    print(f"[schedule error: {e}]")
+-+                    return "gagal nyimpen jadwalnya, cek koneksi atau setting Notion ya."
+-+                return f"sip, ditambah: {item['title']} ({item['date']})."
+-+    if not looks_like_schedule(text):
+-+        return None
+-+    item = extract_schedule_item(text)
+-+    if not item:
+-+        return None
+-+    _pending = (item, time.monotonic())
+-+    return f"Tambah ke jadwal? {item['title']} ({item['kind']}) {item['date']} (ya/nggak)"
+-+
+-+
+- # ---------------- WEB SEARCH (keputusan + kata kunci) ----------------
+- def looks_like_search(text):
+-     t = text.strip()
+-diff --git a/holo/brain_server.py b/holo/brain_server.py
+-index 2d9942d..9c1bf5d 100644
+---- a/holo/brain_server.py
+-+++ b/holo/brain_server.py
+-@@ -220,6 +220,9 @@ def chat(body: ChatIn):
+-         return {"reply": ""}
+-     if body.user_id == "owner":                     # command jadwal & tools cuma buat lo
+-         cmd = brain.handle_command(text)
+-+        if cmd is None and not body.images:
+-+            with turn_lock:
+-+                cmd = brain.handle_schedule(text)
+-         if cmd is not None:
+-             return {"reply": cmd}
+-     images = body.images if body.user_id == "owner" else None
+-@@ -237,6 +240,9 @@ def chat_stream(body: ChatIn):
+- 
+-     if body.user_id == "owner":
+-         cmd = brain.handle_command(text)
+-+        if cmd is None and not body.images:
+-+            with turn_lock:
+-+                cmd = brain.handle_schedule(text)
+-         if cmd is not None:
+-             def one():
+-                 yield cmd
+-diff --git a/holo/schedule.py b/holo/schedule.py
+-index 63de08a..9f88de3 100644
+---- a/holo/schedule.py
+-+++ b/holo/schedule.py
+-@@ -1,5 +1,8 @@
+- import json
+- import os
+-+import time
+-+
+-+import requests
+- 
+- from datetime import datetime, date, timedelta
+- 
+-@@ -8,7 +11,58 @@ from holo.config import data_path
+- SCHEDULE_FILE = data_path("schedule.json")
+- 
+- 
+-+# ---------------- NOTION (opsional) ----------------
+-+# Aktif kalau dua variabel ini diisi di .env. Kolom database: Name (title), Date (date),
+-+# Kind (select), Done (checkbox).
+-+NOTION_TOKEN = os.environ.get("NOTION_TOKEN", "").strip()
+-+NOTION_SOURCE = os.environ.get("NOTION_DATA_SOURCE_ID", "").strip()
+-+USE_NOTION = bool(NOTION_TOKEN and NOTION_SOURCE)
+-+CACHE_SEC = 60
+-+_cache = {"at": None, "events": []}
+-+
+-+
+-+def _notion(method, path, body):
+-+    r = requests.request(method, f"https://api.notion.com/v1/{path}", json=body, timeout=10,
+-+                         headers={"Authorization": f"Bearer {NOTION_TOKEN}",
+-+                                  "Notion-Version": "2025-09-03"})
+-+    r.raise_for_status()
+-+    return r.json()
+-+
+-+
+-+def _to_event(page):
+-+    p = page["properties"]
+-+    return {"id": page["id"],
+-+            "date": p["Date"]["date"]["start"][:10],
+-+            "title": "".join(t["plain_text"] for t in p["Name"]["title"]) or "(tanpa judul)",
+-+            "kind": (p["Kind"]["select"] or {}).get("name", "task"),
+-+            "done": False}
+-+
+-+
+-+def _notion_load():
+-+    if _cache["at"] is not None and time.monotonic() - _cache["at"] < CACHE_SEC:
+-+        return _cache["events"]
+-+    body = {"page_size": 100,
+-+            "filter": {"and": [{"property": "Done", "checkbox": {"equals": False}},
+-+                               {"property": "Date", "date": {"is_not_empty": True}}]},
+-+            "sorts": [{"property": "Date", "direction": "ascending"}]}
+-+    try:
+-+        events = []
+-+        while True:
+-+            data = _notion("POST", f"data_sources/{NOTION_SOURCE}/query", body)
+-+            events += [_to_event(p) for p in data["results"]]
+-+            if not data.get("has_more"):
+-+                break
+-+            body["start_cursor"] = data["next_cursor"]
+-+        _cache["events"] = events
+-+    except Exception as e:                      # Notion mati: chat tetap jalan, pakai data terakhir
+-+        print(f"[notion error: {e}]")
+-+    _cache["at"] = time.monotonic()
+-+    return _cache["events"]
+-+
+-+
+- def load_events():
+-+    if USE_NOTION:
+-+        return _notion_load()
+-     if os.path.exists(SCHEDULE_FILE):
+-         with open(SCHEDULE_FILE, "r", encoding="utf-8") as f:
+-             return json.load(f)
+-@@ -20,6 +74,14 @@ def save_events(events):
+- 
+- def add_event(date_str, title, kind="task"):
+-     d = datetime.strptime(date_str, "%Y-%m-%d").date() 
+-+    if USE_NOTION:
+-+        _notion("POST", "pages", {
+-+            "parent": {"type": "data_source_id", "data_source_id": NOTION_SOURCE},
+-+            "properties": {"Name": {"title": [{"text": {"content": title}}]},
+-+                           "Date": {"date": {"start": d.isoformat()}},
+-+                           "Kind": {"select": {"name": kind}}}})
+-+        _cache["at"] = None
+-+        return
+-     events = load_events()
+-     events.append({"date": d.isoformat(), "title": title, "kind": kind, "done": False})
+-     events.sort(key=lambda e: e["date"])
+-@@ -29,6 +91,10 @@ def mark_done(i):
+-     if i < 0:
+-         raise IndexError("event index cannot be negative")
+-     events = load_events()
+-+    if USE_NOTION:
+-+        _notion("PATCH", f"pages/{events[i]['id']}", {"properties": {"Done": {"checkbox": True}}})
+-+        _cache["at"] = None
+-+        return
+-     events[i]["done"] = True
+-     save_events(events)
+- 
+diff --git a/tests/test_holo.py b/tests/test_holo.py
+index c5516dc..3cdce40 100644
+--- a/tests/test_holo.py
++++ b/tests/test_holo.py
+@@ -312,3 +312,19 @@ class DiscordMultiSpeakerTests(unittest.TestCase):
+ 
+ if __name__ == "__main__":
+     unittest.main()
++
++
++class SafeJsonTests(unittest.TestCase):
++    def test_atomic_write_and_corrupt_recovery(self):
++        import tempfile
++        from holo.config import read_json, write_json
++        with tempfile.TemporaryDirectory() as d:
++            p = os.path.join(d, "x.json")
++            self.assertEqual(read_json(p, []), [])               # belum ada -> default
++            write_json(p, {"a": 1})
++            self.assertEqual(read_json(p, None), {"a": 1})
++            self.assertEqual([f for f in os.listdir(d) if f.endswith(".tmp")], [])
++            with open(p, "w") as f:
++                f.write("{rusak")
++            self.assertEqual(read_json(p, []), [])               # rusak -> default, bukan crash
++            self.assertTrue(os.path.exists(p + ".bad"))
