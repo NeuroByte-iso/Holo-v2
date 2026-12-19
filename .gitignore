@@ -5,7 +5,7 @@ venv/
 .env
 .DS_Store
 *.zip
-
+patches/
 
 # Audio & media sementara
 *.wav
