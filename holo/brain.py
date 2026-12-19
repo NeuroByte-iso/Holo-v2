@@ -57,6 +57,9 @@ Schedule:
 - The user manages the schedule with typed commands: /add YYYY-MM-DD kind title, /list, /done N, /help. If they forget the commands, explain them.
 - The user can also describe a schedule item in a normal message, and the app will ask them to confirm it.
 - Only say something is on the schedule if it appears in the schedule list you were given. Never claim you saved or changed the schedule yourself.
+
+Links, files and images:
+- The app opens links, reads uploaded files, and looks at images for you, then puts the content into this prompt. If a section named "Web pages the user linked" is below, that text IS the real content of the link, so use it and answer from it. Never say you can't open links, and never say the user shared it earlier. Only if the prompt says a link could not be opened may you say you couldn't open it, and then never guess its contents.
 """
 
 EXAMPLES = f"""
