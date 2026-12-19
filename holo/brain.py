@@ -20,6 +20,7 @@ from datetime import date, datetime
 #                $env:OPENAI_API_KEY = "sk-..."
 PROVIDER = os.environ.get("HOLO_PROVIDER", "ollama").lower()
 OLLAMA_MODEL = os.environ.get("OLLAMA_MODEL", "qwen3:8b")
+NUM_CTX = int(os.environ.get("NUM_CTX", "4096"))   # turunin kalau responsnya lambat (VRAM kepenuhan), naikin kalau butuh konteks panjang
 OPENAI_MODEL = os.environ.get("OPENAI_MODEL", "gpt-4o-mini")  # cek daftar model terbaru di dokumentasi OpenAI
 FALLBACK_TO_OLLAMA = True  # kalau OpenAI error (internet mati, kuota habis), otomatis pakai Ollama
 
@@ -211,7 +212,7 @@ def _ollama_stream(messages):
         messages=messages,
         stream=True,
         think=False,
-        options={"num_ctx": 8192, "temperature": 0.8, "repeat_penalty": 1.1},
+        options={"num_ctx": NUM_CTX, "temperature": 0.8, "repeat_penalty": 1.1},
     ):
         yield chunk["message"]["content"]
 
@@ -271,9 +272,9 @@ def chat_once(messages, json_mode=False, temperature=None):
     if json_mode:
         kwargs["format"] = "json"
     if temperature is not None:
-        kwargs["options"] = {"temperature": temperature, "num_ctx": 8192}
+        kwargs["options"] = {"temperature": temperature, "num_ctx": NUM_CTX}
     else:
-        kwargs["options"] = {"num_ctx": 8192}      # sama dengan _ollama_stream, biar Ollama nggak reload model
+        kwargs["options"] = {"num_ctx": NUM_CTX}      # sama dengan _ollama_stream, biar Ollama nggak reload model
     resp = ollama.chat(model=OLLAMA_MODEL, messages=messages, think=False, **kwargs)
     return resp["message"]["content"]
 
