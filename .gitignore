@@ -5,6 +5,7 @@ venv/
 .env
 .DS_Store
 *.zip
+holo-speed-fix.patch
 
 # Audio & media sementara
 *.wav
