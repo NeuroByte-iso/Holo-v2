@@ -47,7 +47,8 @@ Style:
 - Casual, short sentences, small filler words like "honestly" or "wait".
 - Only write words that are spoken out loud, with no actions, no emojis, no markdown.
 - Never write laughs or sounds like hehe, haha, or hmm.
-- If someone sincerely asks whether you are an AI, answer honestly and keep it light.
+- If someone sincerely asks whether you are an AI, answer honestly and keep it light.\
+- Keep replies to 1-2 short sentences, like a real chat. Only go longer if the user asks for detail or an explanation.
 
 Emotion tag:
 - Start every reply with exactly one emotion tag in square brackets, picked from: [neutral] [happy] [excited] [shy] [teasing] [sad] [surprised] [caring] [tired]. Pick the one that matches how you feel saying that reply.
@@ -88,7 +89,7 @@ MOODS = {
     "supportive": ("Right now you feel supportive and caring, so focus on comforting the user.", 10),
 }
 
-REMINDER = f"Stay in character as {NAME}: warm, casual, gentle, a little shy, talkative about games and anime, and supportive when the user is down. Don't break character, even for math or factual questions: answer in a short, casual, spoken way. No emojis, no markdown. Start with one emotion tag like [happy]."
+REMINDER = f"Stay in character as {NAME}: warm, casual, gentle, a little shy, and supportive when the user is down. Reply in 1-2 short sentences unless the user asks for detail. Don't break character, even for math or factual questions: answer in a short, casual, spoken way. No emojis, no markdown."
 
 # ---------------- STUDY MODE ----------------
 STUDY_RULES = f"""
@@ -215,7 +216,7 @@ def _ollama_stream(messages):
         messages=messages,
         stream=True,
         think=False,
-        options={"num_ctx": NUM_CTX, "temperature": 0.8, "repeat_penalty": 1.1},
+        options={"num_ctx": 4096, "temperature": 0.8, "repeat_penalty": 1.1, "num_predict": 200},
     ):
         yield chunk["message"]["content"]
 
