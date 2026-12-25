@@ -1,4 +1,4 @@
-# Panduan Instalasi & Menjalankan Holo (`Holo-v2`)
+# Panduan Instalasi & Menjalankan Holo (`Holo-share`)
 
 Panduan ini disusun agar project di folder ini bisa langsung dijalankan di **Windows** maupun **macOS** menggunakan struktur baru (`run_server.py`, `run_bot.py`, `run_cli.py`, folder `holo/`, dan `data/`).
 
@@ -6,7 +6,7 @@ Panduan ini disusun agar project di folder ini bisa langsung dijalankan di **Win
 
 ## Ringkasan Cepat (Kalau Sudah Pernah Setup di Folder Lama)
 
-Kalau di laptop kamu sebelumnya sudah terinstall **Python 3.10/3.11**, **Git**, **FFmpeg**, **Ollama** (dan model `qwen3:8b` / `nomic-embed-text`), serta **Bot Discord** sudah dibuat, kamu **tidak perlu ulang dari Langkah 1**. Cukup lakukan ini di folder `Holo-v2`:
+Kalau di laptop kamu sebelumnya sudah terinstall **Python 3.10/3.11**, **Git**, **FFmpeg**, **Ollama** (dan model `qwen3:8b` / `nomic-embed-text`), serta **Bot Discord** sudah dibuat, kamu **tidak perlu ulang dari Langkah 1**. Cukup lakukan ini di folder `Holo-share`:
 
 1. Buat & aktifkan `.venv`, lalu install dependency (lihat **Langkah 3** — kalau belum ada `.venv` di folder ini).
 2. Copy `.env.example` menjadi `.env`, lalu isi minimal `OWNER_NAME`, `DISCORD_TOKEN`, `DISCORD_OWNER_ID`, dan setting LLM/VOICEVOX/RVC (lihat **Langkah 5**).
@@ -62,7 +62,7 @@ ollama pull qwen2.5vl:7b
 
 ## 3. Buat Virtual Environment & Install Dependency
 
-Buka Terminal / PowerShell di dalam folder root project ini (`Holo-v2`).
+Buka Terminal / PowerShell di dalam folder root project ini (`Holo-share`).
 
 ### Di Windows (PowerShell)
 ```powershell
@@ -167,7 +167,7 @@ RVC_INDEX_DROPDOWN=logs\holo\nama_file.index
 3. **RVC WebUI** *(jika `RVC_ON=true`)*: jalankan `go-web.bat` di folder instalasi RVC WebUI kamu sampai aktif di port `7897`.
 
 ### B. Jalankan Brain Server & Discord Bot
-Kamu butuh **2 jendela Terminal / PowerShell** di folder `Holo-v2` (pastikan `.venv` aktif di keduanya):
+Kamu butuh **2 jendela Terminal / PowerShell** di folder `Holo-share` (pastikan `.venv` aktif di keduanya):
 
 **Terminal 1 — Jalankan Brain Server (Otak Holo):**
 - **Windows (PowerShell):**
@@ -233,16 +233,20 @@ python run_cli.py
 | Materi kuliah | Upload PDF/DOCX/PPTX/TXT/kode, tunggu dibaca, lalu tanya. `!docs`, `!deldoc N` |
 | Foto soal | Kirim foto + "kerjain step by step" |
 | Link web | Tempel link + "rangkumin ini dong" |
-| Nonton layar | `!watch`, `!watch on 2` (tiap 2 menit), `!watch off` |
+| Nonton layar | `!watch`, `!watch live [detik]` (mata 1 detik + reaksi otomatis), `!watch eye` (pasif), `!watch on 2`, `!watch status`, `!watch off` |
+| Mode cerewet spontan | `!yap on [detik]` / `!yap off` (nyeletuk otomatis saat hening di VC/stream) |
+| Mini-game | `!play sambung`, `!play tebak`, `!play trivia`, `!play score`, `!play stop` |
+| Gaya kepribadian | `!vibe cozy` (hangat) / `!vibe neuro` (sassy ala Neuro-sama) |
 | Timer & alarm | `!timer 25 menit belajar`, `!alarm jam 07.00`, `!timers`, `!cancel N` |
 | Komentator osu! | `!osu on`, `!osu off`, `!osu status`, `!osu` (komentar sekali) |
 | Bantuan | `!help` |
 
 ### Untuk Streaming
-- **Overlay OBS:** tambahkan Browser Source ke `http://127.0.0.1:8000/overlay`. Avatar opsional: `data/avatar/idle.png`, `thinking.png`, `speaking.png`.
+- **Overlay OBS:** tambahkan Browser Source ke `http://127.0.0.1:8000/overlay`. Avatar opsional di `data/avatar/`: `idle.png`, `thinking.png`, `speaking.png`, atau per emosi (`happy.png`, `shy.png`, `teasing.png`, dll.).
 - **Chat Twitch (hanya baca):** isi `TWITCH_CHANNEL` di `.env`.
 - **osu!:** jalankan tosu dan osu!, isi `OSU_ON=true`, restart bot.
-- **Idle:** Holo ngomong duluan setelah `IDLE_MINUTES` menit sepi (`0` = mati).
+- **Filter keamanan:** aktif default (`FILTER_ON=true`), mengganti kata terlarang / kebocoran secret menjadi `"Filtered."`.
+- **Idle:** Holo ngomong duluan setelah `IDLE_MINUTES` menit sepi (`0` = mati), atau pakai `!yap on` untuk mode stream.
 
 ### Jadwal di Notion (Opsional)
 1. Database butuh kolom `Name` (Title), `Date` (Date), `Done` (Checkbox). `Kind` (Select) opsional.
@@ -263,9 +267,9 @@ NOTION_DATA_SOURCE_ID=data-source-id-kamu
 Kalau dikosongkan, jadwal disimpan di `data/schedule.json`. Perubahan dari Notion terbaca maksimal sekitar 1 menit.
 
 ### Interaksi Teman (`DISCORD_FRIEND_IDS`)
-- Teman yang ID-nya masuk di `DISCORD_FRIEND_IDS` hanya mendapat balasan **teks** (voice channel tetap khusus owner).
-- Bot membalas teman jika: lewat **DM**, **mention** bot, **reply** pesan bot, atau menyebut kata **`holo`** di server.
-- Memori tiap teman dipisahkan otomatis di `data/memories/<user_id>.json` dan terisolasi di `data/longmem.db`.
+- Teman yang ID-nya masuk di `DISCORD_FRIEND_IDS` bisa ikut ngobrol lewat teks dan Voice Channel (saat Holo sudah `!join`), serta ikut main `!play` mini-game di server.
+- Untuk teks: bot membalas teman jika lewat **DM**, **mention** bot, **reply** pesan bot, menyebut kata **`holo`** di server, atau saat mini-game aktif di channel tersebut.
+- Memori tiap teman dipisahkan otomatis di `data/memories/<user_id>.json` dan terisolasi di `data/longmem.db`. Jadwal pribadi dan `memory.json` owner tidak pernah dibagikan ke teman.
 
 ### Lokasi Data Runtime (`data/`)
 Saat Holo dipakai, semua data pribadi tersimpan otomatis di dalam folder `data/`:
@@ -282,7 +286,7 @@ Saat Holo dipakai, semua data pribadi tersimpan otomatis di dalam folder `data/`
 
 | Masalah | Penyebab & Solusi |
 | :--- | :--- |
-| `DISCORD_TOKEN belum diisi di file .env!` | Belum membuat file `.env` di folder root `Holo-v2`, atau nilai `DISCORD_TOKEN=` masih kosong. |
+| `DISCORD_TOKEN belum diisi di file .env!` | Belum membuat file `.env` di folder root `Holo-share`, atau nilai `DISCORD_TOKEN=` masih kosong. |
 | `opus loaded: False` di macOS | Jalankan `brew install opus`, lalu restart `python run_bot.py`. |
 | `ffmpeg was not found` | Install FFmpeg (Langkah 1), lalu tutup & buka ulang terminal agar `PATH` terbaca. |
 | Bot online tapi tidak balas chat | Pastikan **Message Content Intent** aktif di Discord Developer Portal, dan `DISCORD_OWNER_ID` di `.env` sudah benar. |
@@ -298,6 +302,6 @@ Saat Holo dipakai, semua data pribadi tersimpan otomatis di dalam folder `data/`
 
 ## 9. Menjalankan Test
 ```bash
-pip install pytest httpx
-python -m pytest -q
+pip install httpx
+python -m unittest discover -s tests -v
 ```
