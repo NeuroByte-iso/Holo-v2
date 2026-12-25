@@ -9,7 +9,7 @@ from unittest.mock import patch
 import numpy as np
 from fastapi.testclient import TestClient
 
-from holo import brain, brain_server, discord_bot, live_chat, osu, schedule
+from holo import brain, brain_server, discord_bot, live_chat, minigame, osu, safety, schedule
 
 
 class BrainTests(unittest.TestCase):
@@ -104,7 +104,36 @@ class BrainTests(unittest.TestCase):
             reply = brain.generate_reply("susah ga?", user_id="owner", game_context="Playing osu!: Freedom Dive")
 
         self.assertEqual(reply, "Keren mapnya!")
-        self.assertIn("Freedom Dive", seen_msgs[0]["content"])
+        self.assertIn("Freedom Dive", seen_msgs[-1]["content"])
+
+    def test_neuro_vibe_toggle_and_prompt(self):
+        self.assertEqual(brain.get_vibe(), "cozy")
+        msg = brain.handle_command("/vibe neuro")
+        self.assertIn("neuro mode ON", msg)
+        self.assertEqual(brain.get_vibe(), "neuro")
+
+        mem = brain.get_mem("owner")
+        with patch.object(brain, "format_for_prompt", return_value=""), \
+             patch.object(brain.longmem, "search", return_value=[]):
+            msgs = brain.build_messages(mem, uid="owner")
+        self.assertIn("NEURO MODE", msgs[0]["content"])
+
+    def test_watch_idle_does_not_leak_private_messages(self):
+        mem = brain.get_mem("owner")
+        mem["messages"] = [{"role": "user", "content": "RAHASIA_DM_KU"}]
+        seen_msgs = []
+
+        def fake_stream(msgs):
+            seen_msgs.extend(msgs)
+            yield "[happy] Wah seru tuh!"
+
+        with patch.object(brain.tools, "describe_images", return_value="Playing a game"), \
+             patch.object(brain, "chat_stream", side_effect=fake_stream):
+            reply = brain.generate_idle(kind="watch", images=["img"])
+
+        self.assertEqual(reply, "Wah seru tuh!")
+        joined = "\n".join(m["content"] for m in seen_msgs)
+        self.assertNotIn("RAHASIA_DM_KU", joined)
 
 
 class BrainServerTests(unittest.TestCase):
@@ -310,10 +339,6 @@ class DiscordMultiSpeakerTests(unittest.TestCase):
         self.assertIn(100, discord_bot.mic.buffers)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class SafeJsonTests(unittest.TestCase):
     def test_atomic_write_and_corrupt_recovery(self):
         import tempfile
@@ -328,3 +353,43 @@ class SafeJsonTests(unittest.TestCase):
                 f.write("{rusak")
             self.assertEqual(read_json(p, []), [])               # rusak -> default, bukan crash
             self.assertTrue(os.path.exists(p + ".bad"))
+
+
+class SafetyTests(unittest.TestCase):
+    def test_blocks_secrets_and_slurs(self):
+        out, hit = safety.check_output("tokenku adalah sk-abcdefghijklmnopqrstuvwxyz1234")
+        self.assertTrue(hit)
+        self.assertEqual(out, "Filtered.")
+
+        out2, hit2 = safety.check_output("Halo, lagi santai aja nih.")
+        self.assertFalse(hit2)
+        self.assertEqual(out2, "Halo, lagi santai aja nih.")
+
+
+class MiniGameTests(unittest.TestCase):
+    def test_sambung_and_trivia_and_tebak(self):
+        gm = minigame.MiniGameManager(llm_fn=lambda *a, **kw: '{"q": "2+2?", "a": "4", "alt": ["empat"]}')
+
+        start = gm.start("sambung", channel_id=1)
+        self.assertIn("Sambung Kata", start)
+        need = gm.state["need"]
+        # beri kata valid dimulai huruf 'need' dan diakhiri 'a'
+        word = need + "ika"
+        res = gm.handle_turn("Mauri", word)
+        self.assertIn("diterima", res)
+        self.assertGreaterEqual(gm.scores["Mauri"], 1)
+
+        gm.start("trivia", channel_id=1)
+        self.assertIn("2+2?", gm.state["current"]["q"])
+        ok_msg = gm.handle_turn("Mauri", "jawabannya 4")
+        self.assertIn("Betul", ok_msg)
+
+        gm.start("tebak", channel_id=1)
+        secret = gm.state["secret"]
+        win = gm.handle_turn("Temen", secret)
+        self.assertIn("Bener!", win)
+        self.assertEqual(gm.scores["Temen"], 3)
+
+
+if __name__ == "__main__":
+    unittest.main()

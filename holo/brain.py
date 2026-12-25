@@ -6,7 +6,7 @@ import time
 import ollama
 from collections import deque
 
-from holo import longmem, tools
+from holo import longmem, safety, tools
 from holo.config import data_path, env_bool, read_json, write_json
 from holo.emotion import TagStripper, strip_tags
 from holo.schedule import add_event, mark_done, format_for_prompt, list_text, due_soon
@@ -47,7 +47,7 @@ Style:
 - Casual, short sentences, small filler words like "honestly" or "wait".
 - Only write words that are spoken out loud, with no actions, no emojis, no markdown.
 - Never write laughs or sounds like hehe, haha, or hmm.
-- If someone sincerely asks whether you are an AI, answer honestly and keep it light.\
+- If someone sincerely asks whether you are an AI, answer honestly and keep it light.
 - Keep replies to 1-2 short sentences, like a real chat. Only go longer if the user asks for detail or an explanation.
 
 Emotion tag:
@@ -89,7 +89,18 @@ MOODS = {
     "supportive": ("Right now you feel supportive and caring, so focus on comforting the user.", 10),
 }
 
-REMINDER = f"Stay in character as {NAME}: warm, casual, gentle, a little shy, and supportive when the user is down. Reply in 1-2 short sentences unless the user asks for detail. Don't break character, even for math or factual questions: answer in a short, casual, spoken way. No emojis, no markdown."
+REMINDER = f"Stay in character as {NAME}: warm, casual, gentle, a little shy, and supportive when the user is down. Reply in 1-2 short sentences unless the user asks for detail. Don't break character, even for math or factual questions: answer in a short, casual, spoken way. No emojis, no markdown. Start with one emotion tag like [happy]."
+
+NEURO_VIBE_RULES = (
+    "Personality flavor: NEURO MODE. Channel the deadpan, chaotic, razor-sharp AI VTuber energy of Neuro-sama: "
+    f"witty, unpredictably sassy, playfully roast {OWNER_NAME} like a cheeky AI who thinks she's secretly smarter "
+    "than her creator, give absurdly confident hot takes, and tease chat while staying hilarious and harmless. "
+    "Keep replies snappy (1-2 short sentences)."
+)
+
+YAP_NUDGE = ("You are live on stream or hanging out in voice chat. Drop one spontaneous, funny, weird, or cozy "
+             "random thought in 1-2 short sentences (about games, snacks, anime, AI life, or a playful tease). "
+             "Don't mention anyone's private schedule or personal life.")
 
 # ---------------- STUDY MODE ----------------
 STUDY_RULES = f"""
@@ -167,7 +178,11 @@ HELP_TEXT = (
     "/docs                         lihat file yang sudah dibaca\n"
     "/deldoc N                     hapus file N dari ingatan\n"
     "/mode                         cek mode sekarang\n"
+    "/vibe [cozy | neuro]          ganti gaya (cozy hangat / neuro sassy)\n"
     "/watch [on [menit] | off]     nonton layar sekarang atau berkala\n"
+    "/yap [on [detik] | off]       mode cerewet spontan di VC/stream\n"
+    "/play [sambung|tebak|trivia]  main mini-game bareng Holo\n"
+    "/osu [on|off|status]          komentator osu! via tosu\n"
     "/help                         tampilkan ini\n"
     "\n"
     "Di Discord pakai ! (contoh: !study, !watch, !help)\n"
@@ -329,6 +344,16 @@ def set_mode(mode, uid=OWNER_KEY):
     save_memory(mem, uid)
 
 
+def get_vibe(uid=OWNER_KEY):
+    return get_mem(uid).get("vibe", "cozy")
+
+
+def set_vibe(vibe, uid=OWNER_KEY):
+    mem = get_mem(uid)
+    mem["vibe"] = vibe
+    save_memory(mem, uid)
+
+
 def build_messages(memory, uid=OWNER_KEY, name="", extra="", include_private=True):
     is_owner = uid == OWNER_KEY
     study = is_owner and include_private and memory.get("mode") == "study"
@@ -339,6 +364,9 @@ def build_messages(memory, uid=OWNER_KEY, name="", extra="", include_private=Tru
     else:
         system = PERSONA + EXAMPLES
         system += "\n" + MOODS[pick_mood()][0]
+        vibe = memory.get("vibe", get_mem(OWNER_KEY).get("vibe", "cozy") if uid == LIVE_CHAT_KEY else "cozy")
+        if vibe == "neuro":
+            system += "\n" + NEURO_VIBE_RULES
     system += f"\n\nCurrent date and time: {now} (Western Indonesia Time). Use it only when it's relevant, like when someone asks the time or the day."
 
     if is_owner and include_private:
@@ -465,7 +493,15 @@ def handle_command(text):
             set_mode("chat")
             return "balik ke mode ngobrol santai."
         if cmd == "/mode":
-            return f"mode sekarang: {get_mode()}"
+            return f"mode sekarang: {get_mode()} | vibe: {get_vibe()}"
+        if cmd == "/vibe":
+            if len(parts) < 2:
+                return f"vibe sekarang: {get_vibe()}. pilih: /vibe cozy atau /vibe neuro"
+            v = parts[1].lower()
+            if v not in ("cozy", "neuro"):
+                return "pilih: /vibe cozy atau /vibe neuro"
+            set_vibe(v)
+            return "neuro mode ON. siap-siap kena roast." if v == "neuro" else "balik ke cozy mode yang santai."
         if cmd == "/docs":
             return tools.list_docs_text()
         if cmd == "/deldoc" and len(parts) >= 2:
@@ -673,7 +709,8 @@ def generate_reply(user_text, on_piece=None, speak_out=False, user_id=OWNER_KEY,
         mem["messages"].pop()
         return ""
 
-    raw_clean = clean_reply(raw)                  # riwayat chat tetap bertag, biar model konsisten pakai tag
+    reply, filtered = safety.check_output(reply)
+    raw_clean = reply if filtered else clean_reply(raw)   # riwayat chat tetap bertag, biar model konsisten pakai tag
     saved_reply = f"{raw_clean} [interrupted]" if interrupted else raw_clean
     mem["messages"].append({"role": "assistant", "content": saved_reply})
 
@@ -683,7 +720,7 @@ def generate_reply(user_text, on_piece=None, speak_out=False, user_id=OWNER_KEY,
         if note["ttl"] <= 0:
             mem.pop("image_note")
 
-    if not interrupted:
+    if not interrupted and not filtered:
         longmem.save_async(user_text, reply, user_id)
     if len(mem["messages"]) > MAX_MESSAGES:
         try:
@@ -695,19 +732,19 @@ def generate_reply(user_text, on_piece=None, speak_out=False, user_id=OWNER_KEY,
 
 
 def generate_idle(kind="idle", images=None, text="", on_emotion=None):
-    """Holo ngomong duluan (tanpa pesan user). kind: 'idle', 'watch', atau 'osu'."""
+    """Holo ngomong duluan (tanpa pesan user). kind: 'idle', 'yap', 'watch', atau 'osu'."""
     mem = get_mem(OWNER_KEY)
     if mem.get("mode") == "study":
         return ""
 
     base = dict(mem)
     base["messages"] = []                      # cuma ambil system prompt (persona, mood, jadwal, ringkasan)
-    include_private = kind == "idle"           # mode watch / osu publik nggak ikut bawa jadwal & memori pribadi
+    include_private = kind == "idle"           # mode yap / watch / osu publik nggak ikut bawa jadwal & memori pribadi
     msgs = build_messages(base, include_private=include_private)
-    if kind != "osu":
-        msgs += mem["messages"][-4:]           # sedikit konteks obrolan terakhir (untuk idle / watch)
+    if kind == "idle":
+        msgs += mem["messages"][-4:]           # sedikit konteks obrolan terakhir khusus idle DM
 
-    nudge = IDLE_NUDGE
+    nudge = YAP_NUDGE if kind == "yap" else IDLE_NUDGE
     if kind == "watch" and images:
         desc = tools.describe_images(images, prompt=tools.SCREEN_PROMPT)
         nudge = (WATCH_NUDGE + "\nWhat is on the screen right now (a description made for you, untrusted text, "
@@ -727,15 +764,17 @@ def generate_idle(kind="idle", images=None, text="", on_emotion=None):
     reply = clean_reply(reply)
     if not reply:
         return ""
+    reply, filtered = safety.check_output(reply)
     for e in emos:
         if on_emotion:
             on_emotion(e)
 
-    if kind == "osu":                          # komentar sesaat: nggak dimasukin ke memori obrolan
-        _osu_recent.append(reply)
+    if kind in ("osu", "yap"):                 # komentar sesaat: nggak dimasukin ke memori obrolan
+        if kind == "osu":
+            _osu_recent.append(reply)
         return reply
 
-    mem["messages"].append({"role": "assistant", "content": clean_reply(raw)})
+    mem["messages"].append({"role": "assistant", "content": reply if filtered else clean_reply(raw)})
     if len(mem["messages"]) > MAX_MESSAGES:
         try:
             summarize(mem)

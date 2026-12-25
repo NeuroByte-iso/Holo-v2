@@ -14,6 +14,7 @@ from faster_whisper.vad import VadOptions, get_speech_timestamps
 from holo import timer
 from holo.config import env_bool, env_int, env_int_set
 from holo.live_chat import TwitchChatReader
+from holo.minigame import MiniGameManager
 from holo.osu import OsuWatcher
 from holo.voice import synth_file
 from holo.schedule import reminders_to_send, mark_reminded, reminder_text
@@ -33,6 +34,7 @@ SENTENCE_END = re.compile(r"(?<=[.!?])\s+|(?<=[。！？])\s*")
 
 IMAGE_EXT = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
 IDLE_MINUTES = env_int("IDLE_MINUTES", 15)      # 0 = matiin idle chatter
+YAP_SECONDS = env_int("YAP_SECONDS", 45)        # jeda default !yap on
 WATCH_MINUTES = env_int("WATCH_MINUTES", 2)     # jeda default !watch on
 TWITCH_CHANNEL = os.environ.get("TWITCH_CHANNEL", "").strip()
 TWITCH_POLL_SEC = env_int("TWITCH_POLL_SEC", 12)
@@ -76,16 +78,20 @@ reminder_task = None
 timer_task = None
 idle_task = None
 watch_task = None
+yap_task = None
 twitch_task = None
 twitch_reader = None
 osu_watcher = None
 osu_task = None
 osu_q = asyncio.Queue()
 osu_enabled = True
+games = MiniGameManager()
 active_channel = None
 watch_enabled = False
 watch_interval_sec = max(1, WATCH_MINUTES) * 60
 last_watch = 0.0
+yap_enabled = False
+yap_interval_sec = max(15, YAP_SECONDS)
 last_activity = 0.0      # kapan owner terakhir ngomong / ngetik
 idle_done = True         # True = jangan ngomong duluan sampai owner aktif lagi
 
@@ -859,6 +865,27 @@ async def osu_loop():
             print(f"[osu error: {e}]")
 
 
+async def yap_loop():
+    """Mode cerewet spontan di VC/stream (!yap on): nyeletuk tiap yap_interval_sec saat hening."""
+    global last_activity
+    await client.wait_until_ready()
+    while not client.is_closed():
+        await asyncio.sleep(3)
+        if not yap_enabled or _busy() or games.active():
+            continue
+        if osu_watcher and osu_watcher.playing:
+            continue
+        if time.monotonic() - last_activity < yap_interval_sec:
+            continue
+        last_activity = time.monotonic()
+        try:
+            reply = await asyncio.to_thread(ask_idle, "yap")
+            if reply:
+                await _send_proactive(reply, show_overlay=True)
+        except Exception as e:
+            print(f"[yap error: {e}]")
+
+
 async def twitch_loop():
     """Baca chat Twitch secara berkala saat Holo lagi senggang."""
     global turn_task
@@ -919,7 +946,7 @@ def _ensure_osu_started():
 
 @client.event
 async def on_ready():
-    global reminder_task, timer_task, idle_task, watch_task, twitch_task, twitch_reader
+    global reminder_task, timer_task, idle_task, watch_task, yap_task, twitch_task, twitch_reader
     _load_opus()
     try:
         await tree.sync()
@@ -935,6 +962,8 @@ async def on_ready():
         idle_task = asyncio.create_task(idle_loop())
     if watch_task is None or watch_task.done():
         watch_task = asyncio.create_task(watch_loop())
+    if yap_task is None or yap_task.done():
+        yap_task = asyncio.create_task(yap_loop())
     if TWITCH_CHANNEL:
         if twitch_reader is None:
             twitch_reader = TwitchChatReader(TWITCH_CHANNEL)
@@ -949,6 +978,7 @@ async def on_ready():
 @client.event
 async def on_message(message):
     global turn_task, active_channel, watch_enabled, watch_interval_sec, last_watch, osu_enabled
+    global yap_enabled, yap_interval_sec
     if message.author.bot or message.author.id not in ALLOWED:
         return
 
@@ -958,8 +988,13 @@ async def on_message(message):
 
     is_owner = message.author.id == OWNER_ID
 
-    # temen: DM = selalu bales, server = kalau di-mention / disebut namanya / di-reply
+    # temen: DM = selalu bales, server = kalau lagi main mini-game di channel ini, atau di-mention / disebut namanya / di-reply
     if not is_owner:
+        if games.active(message.channel.id) and not text.startswith("!"):
+            reply = await asyncio.to_thread(games.handle_turn, message.author.display_name, text)
+            if reply:
+                await _send_proactive(reply, target_channel=message.channel, show_overlay=True)
+                return
         in_dm = message.guild is None
         mentioned = client.user in message.mentions
         named = bool(NAME_RE.search(text))
@@ -1073,9 +1108,45 @@ async def on_message(message):
         await message.channel.send("contoh: `!osu`, `!osu on`, `!osu off`, `!osu status`")
         return
 
+    if low == "!yap" or low.startswith("!yap "):
+        parts = low.split()
+        if len(parts) >= 2 and parts[1] == "on":
+            sec = YAP_SECONDS
+            if len(parts) >= 3 and parts[2].isdigit():
+                sec = max(15, int(parts[2]))
+            yap_interval_sec = sec
+            yap_enabled = True
+            touch()
+            await message.channel.send(f"yap mode ON (nyeletuk tiap {sec} detik kalau hening).")
+            return
+        if len(parts) >= 2 and parts[1] == "off":
+            yap_enabled = False
+            await message.channel.send("yap mode OFF.")
+            return
+        await message.channel.send(f"yap mode sekarang {'ON' if yap_enabled else 'OFF'}. contoh: `!yap on 45` / `!yap off`")
+        return
+
+    if low == "!play" or low.startswith("!play "):
+        arg = text[5:].strip() or "help"
+        reply = await asyncio.to_thread(games.start, arg, message.channel.id)
+        await _send_proactive(reply, target_channel=message.channel, show_overlay=True)
+        return
+
+    if games.active(message.channel.id) and not text.startswith("!") and not images:
+        reply = await asyncio.to_thread(games.handle_turn, message.author.display_name, text)
+        if reply:
+            await _send_proactive(reply, target_channel=message.channel, show_overlay=True)
+            return
+
     PRIVATE_CMDS = ("!add", "!list", "!done", "!docs", "!deldoc", "!timers", "!cancel")
     is_private_cmd = any(low == c or low.startswith(c + " ") for c in PRIVATE_CMDS)
     in_server = message.guild is not None
+    maybe_schedule = (
+        low.strip(".,!? ") in ("y", "ya", "iya", "yes", "yep", "ok", "oke", "gas", "n", "no", "nggak", "ngga", "gak", "ga", "batal", "jangan")
+        or any(w in low for w in ("jadwal", "ingetin", "ingatkan", "tambah", "remind", "schedule",
+                                  "deadline", "ulangan", "ujian", "uts", "uas", "kuis", "quiz",
+                                  "tugas", "exam", "kumpul"))
+    )
 
     async def _send_owner_reply(content, force_dm=False):
         dest = message.author if (force_dm and in_server) else message.channel
@@ -1097,7 +1168,9 @@ async def on_message(message):
         text = "/" + text[1:]
 
     vc = message.guild.voice_client if message.guild else None
-    if vc and vc.is_connected() and not text.startswith("/") and not (turn_task and not turn_task.done()):
+    if (vc and vc.is_connected() and not text.startswith("/")
+            and not (in_server and _friends_in_vc(vc) and maybe_schedule)
+            and not (turn_task and not turn_task.done())):
         turn_task = asyncio.create_task(
             stream_and_speak(vc, message.channel, text, images=images,
                              show_overlay=not _friends_in_vc(vc),

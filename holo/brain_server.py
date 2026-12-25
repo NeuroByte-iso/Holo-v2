@@ -290,8 +290,8 @@ def chat_stream(body: ChatIn):
 
 @app.post("/idle")
 def idle(body: IdleIn = Body(default_factory=IdleIn)):
-    """Holo ngomong duluan ('idle', 'watch', atau 'osu'). Kalau lagi sibuk jawab, lewati aja."""
-    kind = body.kind if body.kind in ("idle", "watch", "osu") else "idle"
+    """Holo ngomong duluan ('idle', 'yap', 'watch', atau 'osu'). Kalau lagi sibuk jawab, lewati aja."""
+    kind = body.kind if body.kind in ("idle", "yap", "watch", "osu") else "idle"
     event_text = body.text.strip()[:500]
     if kind == "osu" and not event_text:
         return {"reply": ""}
@@ -301,7 +301,7 @@ def idle(body: IdleIn = Body(default_factory=IdleIn)):
         images = body.images
         if kind == "watch" and not images:
             images = [tools.grab_screen()]
-        show_overlay = kind in ("watch", "osu")
+        show_overlay = kind in ("yap", "watch", "osu")
         if show_overlay:
             _set_state(status="thinking", speaker="owner", emotion="neutral")
         reply = brain.generate_idle(
@@ -312,7 +312,7 @@ def idle(body: IdleIn = Body(default_factory=IdleIn)):
             _set_state(text=reply)
         return {"reply": reply}
     finally:
-        if kind in ("watch", "osu"):
+        if kind in ("yap", "watch", "osu"):
             _set_state(status="idle")
         turn_lock.release()
 

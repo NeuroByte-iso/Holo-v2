@@ -15,7 +15,7 @@
 ## Struktur Folder
 
 ```text
-Holo-v2/
+Holo-share/
 ├── .env.example          # Template konfigurasi (copy -> .env)
 ├── requirements.txt      # Daftar library Python
 ├── README.md             # Ringkasan project
@@ -27,16 +27,20 @@ Holo-v2/
 ├── tune_rvc.py           # Uji beberapa nilai transpose RVC
 ├── holo/                 # Kode inti aplikasi
 │   ├── config.py         # Loader .env & konfigurasi
-│   ├── brain.py          # Otak LLM, persona, memori, jadwal
+│   ├── brain.py          # Otak LLM, persona, vibe, memori, jadwal
 │   ├── brain_server.py   # FastAPI server (/chat, /chat_stream, /idle, /overlay)
-│   ├── discord_bot.py    # Discord bot (text, multi-speaker voice, watch)
+│   ├── discord_bot.py    # Discord bot (text, multi-speaker voice, watch, game)
+│   ├── emotion.py        # Parser tag emosi ([happy], [shy], dll.)
 │   ├── live_chat.py      # Pembaca chat Twitch (opsional)
+│   ├── minigame.py       # Mini-game interaktif (sambung kata, tebak, trivia)
+│   ├── osu.py            # Pembaca data osu! via tosu (WebSocket)
+│   ├── safety.py         # Filter output & anti-kebocoran secret ("Filtered.")
 │   ├── cli_client.py     # Client terminal
 │   ├── ears.py           # Speech-to-Text (Faster-Whisper)
 │   ├── voice.py          # Text-to-Speech (Edge-TTS / VOICEVOX)
 │   ├── rvc.py            # Client RVC Voice Conversion
 │   ├── longmem.py        # Memori jangka panjang (SQLite + embedding)
-│   ├── schedule.py       # Pencatat jadwal & reminder
+│   ├── schedule.py       # Pencatat jadwal & reminder (lokal / Notion)
 │   ├── timer.py          # Timer & alarm
 │   └── tools.py          # Web, search, RAG file, vision & screenshot
 ├── data/                 # Data runtime (otomatis dibuat, tidak di-commit ke Git)
@@ -71,6 +75,10 @@ Ringkasnya:
 - `!leave` — Holo keluar dari voice channel
 - `!beep` — Tes output audio di voice channel
 - `!watch` / `!watch on [menit]` / `!watch off` — Lihat layar sekali atau berkala dan beri reaksi
+- `!yap on [detik]` / `!yap off` — Mode cerewet spontan ala streamer saat hening di VC/stream
+- `!play sambung` / `!play tebak` / `!play trivia` / `!play score` / `!play stop` — Main mini-game bareng Holo (teman di server bisa ikut)
+- `!osu` / `!osu on` / `!osu off` / `!osu status` — Komentator osu! via `tosu`
+- `!vibe cozy` / `!vibe neuro` — Ganti persona antara Holo hangat atau Neuro-like sassy/chaotic
 - `!timer 25 menit belajar` / `!alarm jam 07.00` / `!timers` / `!cancel N` — Timer & alarm
 - `!study` / `!chat` / `!mode` — Pindah mode belajar step-by-step atau ngobrol santai
 - `!docs` / `!deldoc N` — Lihat atau hapus file materi di RAG (`data/docs.db`)
