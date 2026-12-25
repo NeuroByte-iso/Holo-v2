@@ -16,6 +16,7 @@ from holo.config import env_bool, env_int, env_int_set
 from holo.live_chat import TwitchChatReader
 from holo.minigame import MiniGameManager
 from holo.osu import OsuWatcher
+from holo.screen_eye import ScreenEye
 from holo.voice import synth_file
 from holo.schedule import reminders_to_send, mark_reminded, reminder_text
 from holo.tools import grab_screen, prep_image, SUPPORTED_DOCS, UPLOAD_DIR
@@ -85,6 +86,10 @@ osu_watcher = None
 osu_task = None
 osu_q = asyncio.Queue()
 osu_enabled = True
+EYE_ON = env_bool("EYE_ON", False)              # True = pantau window/layar 1 detik otomatis saat bot nyala
+screen_eye = None
+eye_task = None
+eye_q = asyncio.Queue()
 games = MiniGameManager()
 active_channel = None
 watch_enabled = False
@@ -247,12 +252,20 @@ def _osu_game_context():
     return ""
 
 
+def _screen_context():
+    if screen_eye and screen_eye.enabled:
+        return screen_eye.context()
+    return ""
+
+
 # ---------------- BRAIN ----------------
-def ask_brain(text, user_id="owner", user_name="", images=None, show_overlay=False, game_context=""):
+def ask_brain(text, user_id="owner", user_name="", images=None, show_overlay=False,
+              game_context="", screen_context=""):
     r = requests.post(BRAIN_URL, json={"text": text, "source": "discord", "speak": False,
                                        "user_id": user_id, "user_name": user_name,
                                        "images": images or [], "show_overlay": show_overlay,
-                                       "game_context": game_context}, timeout=600)
+                                       "game_context": game_context,
+                                       "screen_context": screen_context}, timeout=600)
     r.raise_for_status()
     return r.json()["reply"]
 
@@ -407,7 +420,7 @@ async def speak_only(vc, text, show_overlay=False):
 
 
 async def stream_and_speak(vc, text_channel, text, user_id="owner", user_name="", images=None,
-                           prefix="", show_overlay=False, game_context=""):
+                           prefix="", show_overlay=False, game_context="", screen_context=""):
     """Streaming dari /chat_stream: langsung sintesis & putar kalimat pertama sambil LLM masih ngetik."""
     loop = asyncio.get_running_loop()
     sentence_q = asyncio.Queue()
@@ -425,7 +438,8 @@ async def stream_and_speak(vc, text_channel, text, user_id="owner", user_name=""
                 STREAM_URL,
                 json={"text": text, "source": "discord", "speak": False,
                       "user_id": user_id, "user_name": user_name, "images": images or [],
-                      "show_overlay": show_overlay, "game_context": game_context},
+                      "show_overlay": show_overlay, "game_context": game_context,
+                      "screen_context": screen_context},
                 stream=True,
                 timeout=600,
             ) as r:
@@ -564,6 +578,7 @@ async def handle_utterance(vc, text_channel, uid, display_name, audio):
                 vc, text_channel, text, user_id="owner",
                 show_overlay=not _friends_in_vc(vc),
                 game_context=_osu_game_context(),
+                screen_context=_screen_context(),
             )
         else:
             await text_channel.send(f"{display_name} said: {text}")
@@ -783,6 +798,12 @@ def ask_idle(kind="idle", images=None, text=""):
     return r.json()["reply"]
 
 
+def ask_idle_full(kind="idle", images=None, text=""):
+    r = requests.post(IDLE_URL, json={"kind": kind, "images": images or [], "text": text}, timeout=600)
+    r.raise_for_status()
+    return r.json()
+
+
 async def idle_loop():
     """Ngomong duluan SEKALI kalau owner lama diem, baru boleh lagi setelah owner aktif."""
     global idle_done
@@ -819,11 +840,36 @@ async def watch_loop():
         last_watch = time.monotonic()
         try:
             img = await asyncio.to_thread(grab_screen)
-            reply = await asyncio.to_thread(ask_idle, "watch", [img])
+            data = await asyncio.to_thread(ask_idle_full, "watch", [img], _screen_context())
+            reply = data.get("reply", "")
+            if screen_eye and data.get("screen_desc"):
+                screen_eye.record_vision("", data["screen_desc"])
             if reply:
                 await _send_proactive(reply, show_overlay=True)
         except Exception as e:
             print(f"[watch error: {e}]")
+
+
+async def eye_loop():
+    """Terima event perubahan layar dari ScreenEye (1 detik) dan komentari kalau senggang."""
+    await client.wait_until_ready()
+    while not client.is_closed():
+        ts, title, img = await eye_q.get()
+        if not screen_eye or not screen_eye.vision_auto:
+            continue
+        if time.monotonic() - ts > 15 or _busy() or games.active():
+            continue
+        if osu_watcher and osu_watcher.playing:
+            continue
+        try:
+            data = await asyncio.to_thread(ask_idle_full, "watch", [img], _screen_context())
+            reply = data.get("reply", "")
+            if data.get("screen_desc"):
+                screen_eye.record_vision(title, data["screen_desc"])
+            if reply:
+                await _send_proactive(reply, show_overlay=True)
+        except Exception as e:
+            print(f"[eye error: {e}]")
 
 
 async def _osu_say(reply):
@@ -932,6 +978,19 @@ async def _is_reply_to_bot(message):
         return False
 
 
+def _ensure_eye(vision_auto=False, cooldown=None):
+    global screen_eye, eye_task
+    if screen_eye is None:
+        loop = asyncio.get_running_loop()
+        screen_eye = ScreenEye(
+            on_event=lambda title, img: loop.call_soon_threadsafe(
+                eye_q.put_nowait, (time.monotonic(), title, img))
+        )
+    screen_eye.configure(enabled=True, vision_auto=vision_auto, cooldown_sec=cooldown)
+    if eye_task is None or eye_task.done():
+        eye_task = asyncio.create_task(eye_loop())
+
+
 def _ensure_osu_started():
     global osu_watcher, osu_task
     if osu_watcher is None:
@@ -973,6 +1032,9 @@ async def on_ready():
     if OSU_ON:
         _ensure_osu_started()
         print("[osu] komentator nyala, nunggu tosu...")
+    if EYE_ON:
+        _ensure_eye(vision_auto=False)
+        print("[eye] pemantau layar pasif 1 detik nyala.")
 
 
 @client.event
@@ -1048,7 +1110,10 @@ async def on_message(message):
             try:
                 async with message.channel.typing():
                     img = await asyncio.to_thread(grab_screen)
-                    reply = await asyncio.to_thread(ask_idle, "watch", [img])
+                    data = await asyncio.to_thread(ask_idle_full, "watch", [img], _screen_context())
+                    reply = data.get("reply", "")
+                    if screen_eye and data.get("screen_desc"):
+                        screen_eye.record_vision("", data["screen_desc"])
             except Exception as e:
                 await message.channel.send(f"(gagal lihat layar: {e})")
                 return
@@ -1066,11 +1131,30 @@ async def on_message(message):
             last_watch = time.monotonic()
             await message.channel.send(f"siap, aku ikut nonton layar tiap {mins} menit.")
             return
+        if parts[1] == "live":
+            cd = None
+            if len(parts) >= 3 and parts[2].isdigit():
+                cd = int(parts[2])
+            _ensure_eye(vision_auto=True, cooldown=cd)
+            await message.channel.send(
+                f"siap, mata 1 detik aktif + komentar otomatis pas layar berubah (cooldown {screen_eye.cooldown_sec}s)."
+            )
+            return
+        if parts[1] in ("eye", "passive"):
+            _ensure_eye(vision_auto=False)
+            await message.channel.send("siap, pantau window & layar tiap 1 detik secara pasif (nggak nyela kecuali ditanya).")
+            return
+        if parts[1] == "status":
+            st = screen_eye.status_text() if screen_eye else "screen eye: off"
+            await message.channel.send(st)
+            return
         if parts[1] == "off":
             watch_enabled = False
-            await message.channel.send("ok, mode nonton layar dimatiin.")
+            if screen_eye:
+                screen_eye.stop()
+            await message.channel.send("ok, semua mode nonton layar dimatiin.")
             return
-        await message.channel.send("contoh: `!watch` (sekali), `!watch on 2`, `!watch off`")
+        await message.channel.send("contoh: `!watch`, `!watch live [detik]`, `!watch eye`, `!watch on [menit]`, `!watch status`, `!watch off`")
         return
 
     if low == "!osu" or low.startswith("!osu "):
@@ -1174,7 +1258,8 @@ async def on_message(message):
         turn_task = asyncio.create_task(
             stream_and_speak(vc, message.channel, text, images=images,
                              show_overlay=not _friends_in_vc(vc),
-                             game_context=_osu_game_context())
+                             game_context=_osu_game_context(),
+                             screen_context=_screen_context())
         )
         return
 
@@ -1184,6 +1269,7 @@ async def on_message(message):
                 ask_brain, text, images=images,
                 show_overlay=(in_server and not text.startswith("/")),
                 game_context=_osu_game_context(),
+                screen_context=_screen_context(),
             )
     except Exception as e:
         await message.channel.send(f"(otaknya lagi nggak nyambung: {e})")

@@ -9,7 +9,7 @@ from unittest.mock import patch
 import numpy as np
 from fastapi.testclient import TestClient
 
-from holo import brain, brain_server, discord_bot, live_chat, minigame, osu, safety, schedule
+from holo import brain, brain_server, discord_bot, live_chat, minigame, osu, safety, schedule, screen_eye
 
 
 class BrainTests(unittest.TestCase):
@@ -105,6 +105,22 @@ class BrainTests(unittest.TestCase):
 
         self.assertEqual(reply, "Keren mapnya!")
         self.assertIn("Freedom Dive", seen_msgs[-1]["content"])
+
+    def test_screen_context_injected_in_generate_reply(self):
+        seen_msgs = []
+
+        def fake_stream(msgs):
+            seen_msgs.extend(msgs)
+            yield "[happy] Lagi ngoding Python nih."
+
+        with patch.object(brain, "chat_stream", side_effect=fake_stream), \
+             patch.object(brain.longmem, "search", return_value=[]), \
+             patch.object(brain.longmem, "save_async"):
+            reply = brain.generate_reply("ini ngapain?", user_id="owner",
+                                         screen_context="Current active window: Visual Studio Code")
+
+        self.assertEqual(reply, "Lagi ngoding Python nih.")
+        self.assertIn("Visual Studio Code", seen_msgs[-1]["content"])
 
     def test_neuro_vibe_toggle_and_prompt(self):
         self.assertEqual(brain.get_vibe(), "cozy")
@@ -389,6 +405,48 @@ class MiniGameTests(unittest.TestCase):
         win = gm.handle_turn("Temen", secret)
         self.assertIn("Bener!", win)
         self.assertEqual(gm.scores["Temen"], 3)
+
+
+class ScreenEyeTests(unittest.TestCase):
+    def test_tracks_window_skips_private_and_triggers_on_diff(self):
+        triggered = []
+        state = {"title": "Visual Studio Code", "val": 10}
+
+        eye = screen_eye.ScreenEye(
+            on_event=lambda t, img: triggered.append((t, img)),
+            grab_thumb_fn=lambda: np.full((10, 10), state["val"], dtype=np.int16),
+            grab_full_fn=lambda: f"img_{state['val']}",
+            window_fn=lambda: state["title"],
+        )
+        eye.enabled = True
+        eye.vision_auto = True
+        eye.cooldown_sec = 10
+
+        # Frame pertama -> catat window, diff=0 (belum ada frame pembanding)
+        self.assertFalse(eye.step(now=100.0))
+        self.assertIn("Visual Studio Code", eye.context())
+
+        # Layar berubah drastis -> panggil on_event
+        state["val"] = 80
+        self.assertTrue(eye.step(now=101.0))
+        self.assertEqual(triggered, [("Visual Studio Code", "img_80")])
+
+        # Perubahan masih dalam cooldown -> jangan spam vision
+        state["val"] = 150
+        self.assertFalse(eye.step(now=105.0))
+
+        # Window sensitif -> sembunyikan dari context & jangan screenshot
+        state["title"] = "Editing .env - Notepad"
+        state["val"] = 200
+        self.assertFalse(eye.step(now=120.0))
+        self.assertIn("private", eye.context().lower())
+        self.assertEqual(len(triggered), 1)
+
+        # Kembali ke window normal & catat vision
+        state["title"] = "YouTube"
+        eye.step(now=125.0)
+        eye.record_vision("YouTube", "Watching VTuber clip")
+        self.assertIn("Watching VTuber clip", eye.context())
 
 
 if __name__ == "__main__":

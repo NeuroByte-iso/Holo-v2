@@ -18,6 +18,9 @@ from holo.config import data_path
 
 EMBED_MODEL = os.environ.get("EMBED_MODEL", "nomic-embed-text")
 VISION_MODEL = os.environ.get("VISION_MODEL", "qwen2.5vl:7b")
+VISION_PROVIDER = os.environ.get("VISION_PROVIDER", "ollama").lower()
+OPENAI_VISION_MODEL = os.environ.get("OPENAI_VISION_MODEL", "gpt-4o-mini")
+VISION_KEEP_ALIVE = os.environ.get("VISION_KEEP_ALIVE", "0")   # set "5m" kalau VRAM >= 12GB biar model nggak reload terus
 
 # --- web (baca link) ---
 WEB_MAX_CHARS = 5000        # per halaman, biar konteks nggak penuh
@@ -324,11 +327,29 @@ def describe_images(images, question="", prompt=None):
                   "If it shows a problem or exercise, write the full problem out. ")
         if question:
             prompt += f"The user said: {question}"
+
+    if VISION_PROVIDER == "openai" and os.environ.get("OPENAI_API_KEY", "").strip():
+        try:
+            from openai import OpenAI
+            content = [{"type": "text", "text": prompt}]
+            for img in images:
+                content.append({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{img}"}})
+            resp = OpenAI().chat.completions.create(
+                model=OPENAI_VISION_MODEL,
+                messages=[{"role": "user", "content": content}],
+                temperature=0.2,
+                max_tokens=300,
+            )
+            return (resp.choices[0].message.content or "").strip()
+        except Exception as e:
+            print(f"\n[OpenAI vision error, fallback ke Ollama: {e}]")
+
+    keep = int(VISION_KEEP_ALIVE) if VISION_KEEP_ALIVE.isdigit() else VISION_KEEP_ALIVE
     r = ollama.chat(
         model=VISION_MODEL,
         messages=[{"role": "user", "content": prompt, "images": images}],
         options={"temperature": 0.2},
-        keep_alive=0,          # langsung bebasin VRAM biar qwen3 bisa balik
+        keep_alive=keep,
     )
     return r["message"]["content"].strip()
 

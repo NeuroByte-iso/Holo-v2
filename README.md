@@ -35,6 +35,7 @@ Holo-share/
 │   ├── minigame.py       # Mini-game interaktif (sambung kata, tebak, trivia)
 │   ├── osu.py            # Pembaca data osu! via tosu (WebSocket)
 │   ├── safety.py         # Filter output & anti-kebocoran secret ("Filtered.")
+│   ├── screen_eye.py     # Pemantau window & perubahan layar tiap 1 detik
 │   ├── cli_client.py     # Client terminal
 │   ├── ears.py           # Speech-to-Text (Faster-Whisper)
 │   ├── voice.py          # Text-to-Speech (Edge-TTS / VOICEVOX)
@@ -74,7 +75,7 @@ Ringkasnya:
 - `!join` — Holo masuk ke voice channel tempat kamu berada (mendukung owner + teman di `DISCORD_FRIEND_IDS`)
 - `!leave` — Holo keluar dari voice channel
 - `!beep` — Tes output audio di voice channel
-- `!watch` / `!watch on [menit]` / `!watch off` — Lihat layar sekali atau berkala dan beri reaksi
+- `!watch` / `!watch live [detik]` / `!watch eye` / `!watch on [menit]` / `!watch status` / `!watch off` — Lihat layar sekali, pantau 1 detik + reaksi otomatis saat berubah, atau berkala
 - `!yap on [detik]` / `!yap off` — Mode cerewet spontan ala streamer saat hening di VC/stream
 - `!play sambung` / `!play tebak` / `!play trivia` / `!play score` / `!play stop` — Main mini-game bareng Holo (teman di server bisa ikut)
 - `!osu` / `!osu on` / `!osu off` / `!osu status` — Komentator osu! via `tosu`

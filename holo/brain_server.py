@@ -48,6 +48,7 @@ class ChatIn(BaseModel):
     images: list[str] = []      # base64; cuma dipakai kalau user_id == "owner"
     show_overlay: bool = False  # True hanya untuk chat stream/VC/live agar privasi DM/jadwal nggak bocor
     game_context: str = ""      # status live game (mis. osu! dari tosu)
+    screen_context: str = ""    # ringkasan layar & window 1 detik terakhir dari ScreenEye
 
 
 class IdleIn(BaseModel):
@@ -69,7 +70,7 @@ class IngestIn(BaseModel):
 
 
 def run_turn(text, speak, on_piece=None, user_id="owner", user_name="", images=None,
-             cancel_event=None, show_overlay=False, game_context=""):
+             cancel_event=None, show_overlay=False, game_context="", screen_context=""):
     with turn_lock:
         if show_overlay:
             _set_state(status="thinking", speaker=user_name or user_id, emotion="neutral")
@@ -79,6 +80,7 @@ def run_turn(text, speak, on_piece=None, user_id="owner", user_name="", images=N
                 user_id=user_id, user_name=user_name, images=images,
                 cancel_event=cancel_event,
                 game_context=game_context,
+                screen_context=screen_context,
                 on_emotion=(lambda e: _set_state(emotion=e)) if show_overlay else None,
             )
             if reply and show_overlay and brain.get_mode(user_id) != "study":
@@ -232,9 +234,11 @@ def chat(body: ChatIn):
             return {"reply": cmd}
     images = body.images if body.user_id == "owner" else None
     game_ctx = body.game_context.strip()[:400] if body.user_id == "owner" else ""
+    screen_ctx = body.screen_context.strip()[:800] if body.user_id == "owner" else ""
     return {"reply": run_turn(text, body.speak, user_id=body.user_id,
                               user_name=body.user_name, images=images,
-                              show_overlay=body.show_overlay, game_context=game_ctx)}
+                              show_overlay=body.show_overlay, game_context=game_ctx,
+                              screen_context=screen_ctx)}
 
 
 @app.post("/chat_stream")
@@ -257,6 +261,7 @@ def chat_stream(body: ChatIn):
 
     images = body.images if body.user_id == "owner" else None
     game_ctx = body.game_context.strip()[:400] if body.user_id == "owner" else ""
+    screen_ctx = body.screen_context.strip()[:800] if body.user_id == "owner" else ""
     q = queue.Queue()
     DONE = object()
     cancel_event = threading.Event()
@@ -266,7 +271,7 @@ def chat_stream(body: ChatIn):
             run_turn(text, body.speak, on_piece=q.put,
                      user_id=body.user_id, user_name=body.user_name, images=images,
                      cancel_event=cancel_event, show_overlay=body.show_overlay,
-                     game_context=game_ctx)
+                     game_context=game_ctx, screen_context=screen_ctx)
         except Exception as e:
             if not cancel_event.is_set():
                 q.put(f"\n[error: {e}]")
@@ -304,13 +309,20 @@ def idle(body: IdleIn = Body(default_factory=IdleIn)):
         show_overlay = kind in ("yap", "watch", "osu")
         if show_overlay:
             _set_state(status="thinking", speaker="owner", emotion="neutral")
-        reply = brain.generate_idle(
+        desc_box = [""]
+        kwargs = dict(
             kind=kind, images=images, text=event_text,
             on_emotion=(lambda e: _set_state(emotion=e)) if show_overlay else None,
         )
+        if kind == "watch":
+            kwargs["on_desc"] = lambda d: desc_box.__setitem__(0, d)
+        reply = brain.generate_idle(**kwargs)
         if reply and show_overlay:
             _set_state(text=reply)
-        return {"reply": reply}
+        out = {"reply": reply}
+        if desc_box[0]:
+            out["screen_desc"] = desc_box[0]
+        return out
     finally:
         if kind in ("yap", "watch", "osu"):
             _set_state(status="idle")
